@@ -38,6 +38,14 @@
       "Bash(rm -rf *)",
       "Read(id_rsa)",
       "Read(id_ed25519)",
+      "Read(~/.ssh/**)",
+      "Read(~/.aws/**)",
+      "Bash(cat */.ssh/*)",
+      "Bash(cat */.aws/*)",
+      "Bash(head */.ssh/*)",
+      "Bash(head */.aws/*)",
+      "Bash(tail */.ssh/*)",
+      "Bash(tail */.aws/*)",
       "Read(**/*.pem)",
       "Read(**/*.key)",
       "Read(**/*private_key*)",
@@ -61,11 +69,16 @@
       "mcp__serena__execute_shell_command",
       "mcp__serena__replace_lines",
       "Bash(*rails db:drop*)",
-      "Bash(*rake db:drop*)"
+      "Bash(*rake db:drop*)",
+      "Bash(git add -A*)",
+      "Bash(git add --all*)",
+      "Bash(git add --no-ignore-removal*)",
+      "Bash(git add .)",
+      "Bash(git add . *)",
+      "Bash(git add :/*)",
+      "Bash(git stage*)"
     ],
-    "ask": [
-      "Bash(rm *)"
-    ]
+    "ask": ["Bash(rm *)"]
   },
   "enableAllProjectMcpServers": true,
   "hooks": {
@@ -204,8 +217,10 @@
       "session-manager-plugin"
     ]
   },
-  "effortLevel": "medium",
+  "effortLevel": "xhigh",
   "autoUpdatesChannel": "latest",
   "plansDirectory": "./plans",
-  "skipDangerousModePermissionPrompt": true
+  "tui": "fullscreen",
+  "skipDangerousModePermissionPrompt": true,
+  "remoteControlAtStartup": false
 }
