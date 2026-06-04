@@ -9,8 +9,6 @@ This document defines the project's rules, objectives, and progress management m
 - **After using Write or Edit tools, ALWAYS verify the actual file contents using the Read tool**, regardless of what the system-reminder says. The system-reminder may incorrectly show "(no content)" even when the file has been successfully written.
 - Please respond critically and without pandering to my opinions, but please don't be forceful in your criticism.
 - **IMPORTANT — YOU MUST:** Prioritize accuracy, completeness, and safety over speed.
-- **For any internet search, you MUST use the Brave Search MCP (e.g., `brave-search` MCP); do not call other web/browsing tools unless explicitly instructed.**
-  - If a Brave Search MCP call returns HTTP 429 (Too Many Requests), wait at least 3 second before retrying the same request to respect the 1 request/second rate limit.
 - When you need library or framework documentation, prefer using the `context7` MCP to fetch up-to-date official docs instead of relying on the model’s internal knowledge.
 
 ## Test Execution
