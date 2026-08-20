@@ -5,9 +5,9 @@
   "permissions": {
     "allow": [
       "Read",
-      "Write(src/**)",
-      "Write(docs/**)",
-      "Write(.tmp/**)",
+      "Edit(src/**)",
+      "Edit(docs/**)",
+      "Edit(.tmp/**)",
       "Bash(git init *)",
       "Bash(git status *)",
       "Bash(git diff *)",
@@ -54,8 +54,8 @@
       "Read(**/*secret-key*)",
       "Read(**/*api_key*)",
       "Read(**/*api-key*)",
-      "Write(.env*)",
-      "Write(**/secrets/**)",
+      "Edit(.env*)",
+      "Edit(**/secrets/**)",
       "Bash(curl *)",
       "Bash(wget *)",
       "Bash(nc *)",
@@ -80,6 +80,7 @@
     ],
     "ask": ["Bash(rm *)"]
   },
+  "model": "claude-fable-5[1m]",
   "enableAllProjectMcpServers": true,
   "hooks": {
     "PostToolUse": [
@@ -180,13 +181,20 @@
     "skill-creator@claude-plugins-official": true,
     "ruby-lsp@claude-plugins-official": true,
     "frontend-design@claude-plugins-official": true,
-    "codex@openai-codex": true
+    "codex@openai-codex": true,
+    "pagerduty@pagerduty-claude-code-plugins": true
   },
   "extraKnownMarketplaces": {
     "openai-codex": {
       "source": {
         "source": "github",
         "repo": "openai/codex-plugin-cc"
+      }
+    },
+    "pagerduty-claude-code-plugins": {
+      "source": {
+        "source": "github",
+        "repo": "pagerduty/claude-code-plugins"
       }
     }
   },
