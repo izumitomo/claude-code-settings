@@ -1,4 +1,4 @@
-"""rm_guard.py のテスト。実行: /usr/bin/python3 -I ~/.claude/hooks/test_rm_guard.py"""
+"""rm_guard.py のテスト。実行: /usr/bin/python3 -I ~/.claude/claude-code-settings/hooks/test_rm_guard.py"""
 import importlib.util
 import json
 import os
@@ -233,6 +233,116 @@ class DecideTest(unittest.TestCase):
     def test_deny_wins_over_ask(self):
         self.assertEqual("deny", self.decide(f"rm -f {self.outside}/a; rm -rf ~"))
 
+    def test_inside_process_substitution(self):
+        self.assertEqual("deny", self.decide("diff <(rm -rf ~) x"))
+
+    def test_inside_here_string_substitution(self):
+        self.assertEqual("deny", self.decide('cat <<< "$(rm -rf ~)"'))
+
+    def test_inside_redirect_target_substitution(self):
+        self.assertEqual("deny", self.decide('echo x > "$(rm -rf ~)"'))
+
+    def test_zsh_equals_command(self):
+        self.assertEqual("deny", self.decide("=rm -rf ~"))
+
+    def test_variable_command_name(self):
+        self.assertEqual("deny", self.decide("r=rm; $r -rf ~"))
+
+    def test_heredoc_to_shell(self):
+        self.assertEqual("deny", self.decide("bash <<'EOF'\nrm -rf ~\nEOF"))
+
+    def test_here_string_to_shell(self):
+        self.assertEqual("deny", self.decide("bash <<< 'rm -rf ~'"))
+
+    def test_heredoc_to_shell_in_work(self):
+        self.assertIsNone(self.decide("bash <<'EOF'\nrm -rf tmp/build\nEOF"))
+
+    def test_deep_unrelated_substitution(self):
+        self.assertIsNone(self.decide("echo $(echo $(echo $(echo $(echo $(echo $(echo hi)))))); rm -f x"))
+
+    def test_mkdir_then_cd_chain(self):
+        self.assertIsNone(self.decide("mkdir -p build && cd build && rm -rf *"))
+
+    def test_single_quoted_substitution(self):
+        self.assertIsNone(self.decide("echo '$(rm -rf ~)'"))
+
+    def test_quoted_separator_inside_substitution(self):
+        self.assertIsNone(self.decide("x=$(echo 'a; rm -rf ~')"))
+
+    def test_comment(self):
+        self.assertIsNone(self.decide("# foo; rm -rf ~\necho ok"))
+
+    def test_heredoc_of_other_command(self):
+        self.assertIsNone(self.decide("cat > note.sh <<'EOF'\nrm -rf ~\nEOF\nbash <<'X'\necho ok\nX"))
+
+    def test_mktemp_in_and_chain(self):
+        self.ctx.env["TMPDIR"] = self.tmp
+        self.assertIsNone(self.decide(
+            'A=$(mktemp) && B=$(mktemp) && bash x.sh >"$A" 2>"$B"; cat "$A"; rm -f "$A" "$B"'))
+
+    def test_unquoted_variable_is_split(self):
+        self.assertEqual("deny", self.decide('X="build $HOME"; rm -rf $X'))
+
+    def test_quoted_variable_is_not_split(self):
+        self.assertIsNone(self.decide('X="build $HOME"; rm -rf "$X"'))
+
+    def test_alias_via_eval(self):
+        self.assertEqual("deny", self.decide("alias x='rm -rf ~'; eval x"))
+
+    def test_zsh_brace_group_without_spaces(self):
+        self.assertEqual("deny", self.decide("{rm -rf ~}"))
+
+    def test_substitution_in_unquoted_heredoc(self):
+        self.assertEqual("deny", self.decide("cat <<EOF\n$(rm -rf ~)\nEOF"))
+
+    def test_zsh_split_flag(self):
+        self.assertEqual("deny", self.decide("X='rm -rf /'; $=X"))
+
+    def test_substitution_in_quoted_heredoc(self):
+        self.assertIsNone(self.decide("cat <<'EOF'\n$(rm -rf ~)\nEOF"))
+
+    def test_cd_to_missing_directory(self):
+        self.assertEqual("ask", self.decide("cd tmp/build; rm -rf *"))
+
+    def test_conditional_cd(self):
+        self.assertEqual("ask", self.decide("[ -d dist ] && cd dist; rm -rf *"))
+
+    def test_shell_s_and_c(self):
+        self.assertEqual("deny", self.decide("bash -s -c 'rm -rf ~'"))
+
+    def test_shell_bundled_option_value(self):
+        self.assertEqual("deny", self.decide("bash -euo pipefail -c 'rm -rf ~'"))
+
+    def test_shell_c_double_dash(self):
+        self.assertEqual("deny", self.decide("bash -c -- 'rm -rf ~'"))
+
+    def test_unresolved_directory_command(self):
+        self.assertEqual("deny", self.decide("$BIN/rm -rf ~"))
+
+    def test_echoed_code_to_shell(self):
+        self.assertEqual("deny", self.decide("echo 'rm -rf ~' | sh"))
+
+    def test_heredoc_piped_to_shell(self):
+        self.assertEqual("deny", self.decide("cat <<'EOF' | bash\nrm -rf ~\nEOF"))
+
+    def test_prefix_assignment_after_then(self):
+        self.assertEqual("deny", self.decide("if true; then X=1 rm -rf ~; fi"))
+
+    def test_backtick_substitution(self):
+        self.assertEqual("deny", self.decide("echo `rm -rf ~`"))
+
+    def test_env_split_string(self):
+        self.assertEqual("deny", self.decide("env -S 'rm -rf ~'"))
+
+    def test_loop_variable_is_not_stale(self):
+        self.assertEqual("ask", self.decide(f"D={self.tmp}/x; for D in ~/Documents; do rm -rf $D; done"))
+
+    def test_xargs_shell_code(self):
+        self.assertEqual("ask", self.decide("cat list | xargs -I{} sh -c 'rm -rf {}'"))
+
+    def test_subshell_with_redirect_restores_cwd(self):
+        self.assertIsNone(self.decide(f"(cd {self.outside})>/dev/null; rm -f x"))
+
 
 class MainTest(unittest.TestCase):
     def run_hook(self, command, cwd):
@@ -248,6 +358,11 @@ class MainTest(unittest.TestCase):
     def test_no_output_in_project(self):
         cwd = os.path.realpath(tempfile.mkdtemp())
         self.assertEqual("", self.run_hook("rm -f sub/foo.txt", cwd))
+
+    def test_quote_split_command_name(self):
+        cwd = os.path.realpath(tempfile.mkdtemp())
+        out = json.loads(self.run_hook("r''m -rf ~", cwd))
+        self.assertEqual("deny", out["hookSpecificOutput"]["permissionDecision"])
 
     def test_deny_output_shape(self):
         cwd = os.path.realpath(tempfile.mkdtemp())

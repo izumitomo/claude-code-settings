@@ -98,11 +98,20 @@ Configuration file that controls Claude Code behavior:
 - MCP related: Use tools like Context7, Playwright, etc.
 
 **deny (blocklist)**:
-- Dangerous commands: `sudo`, `rm -rf`
+- Dangerous commands: `sudo`, `wget`, `nc`
 - Security related: Reading `.env.*` files, `id_rsa`, etc.
 - Direct database operations: `psql`, `mysql`, etc.
 
+`rm` and `curl` are allowed and checked by the PreToolUse hooks below.
+
 #### Hook Configuration (`hooks`)
+
+**PreToolUse** (Checks before Bash commands run)
+- `hooks/rm_guard.py`: Resolves `rm` targets. Passes inside the working and temp directories, asks outside them, and denies `/`, home, system directories and working directories themselves
+- `hooks/curl_guard.py`: Passes `curl` over http/https to `localhost`, `*.localhost`, `127.0.0.0/8`, `[::1]`, `0.0.0.0` and names that `/etc/hosts` maps to loopback, asks for other destinations, and denies running fetched content (`| sh`, `bash <(curl …)`, `eval "$(curl …)"`, etc.) and sending files to other hosts (`-d @file`, `-F name=@file`, `-T file`, etc.)
+- `hooks/shellguard.py`: Shell parser shared by both hooks
+- If a hook exits abnormally, the command asks for confirmation
+- Tests: `/usr/bin/python3 -I hooks/test_rm_guard.py`, `/usr/bin/python3 -I hooks/test_curl_guard.py`
 
 **PostToolUse** (Automatic processing after tool use)
 - Record command history (Bash, Read, Write, etc.)
