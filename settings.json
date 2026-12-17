@@ -91,11 +91,6 @@
             "type": "command",
             "command": "f=\"$HOME/.claude/claude-code-settings/hooks/rm_guard.py\"; [ ! -f \"$f\" ] || /usr/bin/python3 -I \"$f\" || echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"rm ガードが異常終了した\"}}'",
             "timeout": 10
-          },
-          {
-            "type": "command",
-            "command": "f=\"$HOME/.claude/claude-code-settings/hooks/curl_guard.py\"; [ ! -f \"$f\" ] || /usr/bin/python3 -I \"$f\" || echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"curl ガードが異常終了した\"}}'",
-            "timeout": 10
           }
         ]
       }
