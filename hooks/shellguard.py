@@ -20,7 +20,7 @@ UNQUOTE = {ord(v): k for k, v in QUOTED.items()}
 HEREDOC_MARK = chr(0xE0FF)
 ANSI_ESCAPES = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r", "t": "\t",
                 "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
-VAR_RE = re.compile(r"\$(?:\{[=~^]*([A-Za-z_][A-Za-z0-9_]*)\}|[=~^]*([A-Za-z_][A-Za-z0-9_]*))")
+VAR_RE = re.compile(r"\$(?:\{[=~^]*([A-Za-z_][A-Za-z0-9_]*|[0-9]+)\}|[=~^]*([A-Za-z_][A-Za-z0-9_]*|[0-9]))")
 NAME_TAIL_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)$")
 EVAL_FLAG_RE = re.compile(r"\$\{\(([^)]*)\)([A-Za-z_][A-Za-z0-9_]*)?")
 BRACE_EXPANSION_RE = re.compile(r"\{[^{}]*(,|\.\.)[^{}]*\}")
@@ -477,6 +477,16 @@ def script_source(name, args):
 
 
 def shell_source(args):
+    code, stdin, rest = shell_operands(args)
+    if code:
+        return "code", rest[0] if rest else None
+    if stdin or not rest or rest[0] in STDIN_PATHS:
+        return "stdin", None
+    return "file", rest[0]
+
+
+def shell_operands(args):
+    """シェルの引数を (-c があるか, -s があるか, オプションの後に続く引数) に分ける。"""
     code = stdin = False
     j = 0
     while j < len(args):
@@ -493,12 +503,18 @@ def shell_source(args):
             j += 1 + a.count("o") + a.count("O")
         else:
             break
-    rest = args[j:]
-    if code:
-        return "code", rest[0] if rest else None
-    if stdin or not rest or rest[0] in STDIN_PATHS:
-        return "stdin", None
-    return "file", rest[0]
+    return code, stdin, args[j:]
+
+
+def sets_positionals(args):
+    """set の引数が位置パラメータを置き換えるか。"""
+    j = 0
+    while j < len(args):
+        a = args[j]
+        if a in ("-", "--") or a[:1] not in "-+" or len(a) == 1:
+            return True
+        j += 1 + a[1:].count("o")
+    return False
 
 
 def interpreter_source(args, code_letters, value_opts):
@@ -944,6 +960,8 @@ class Analyzer:
                     self.forget(a)
         elif name in SHELLS or name in ("source", "."):
             self.run_script(name, args, seg)
+        elif name == "shift" or (name == "set" and sets_positionals(args)):
+            self.forget_positionals()
         elif name == "mkdir":
             made = (self.resolve(a) for a in args if not a.startswith("-"))
             self.state["made_dirs"].update(p for p in made if p)
@@ -1029,12 +1047,50 @@ class Analyzer:
             return
         kind, value = source
         if kind == "code" and value is not None:
-            self.sub_analyze(restore(value))
+            self.run_code(restore(value), shell_operands(args)[2][1:] if name in SHELLS else [])
         elif kind == "stdin":
             for text in self.redirect_code(seg) + (self.pipe_code(seg) or []):
                 self.sub_analyze(text)
         if name in ("source", "."):
             self.forget_all()
+
+    def run_code(self, code, operands):
+        """sh -c のコード。後に続く引数を $0・$1… として渡す。"""
+        sub = self.child()
+        sub.forget_positionals()
+        try:
+            tokens, _ = lex(code, {})
+        except (ValueError, RecursionError):
+            tokens = None
+        # 関数の中の $1 は関数の引数なので、関数を定義するコードには渡さない
+        if tokens is not None and not function_bodies(tokens):
+            for k, value in enumerate(self.positional_values(operands)):
+                sub.vars[str(k)] = value
+        sub.run(code)
+        self.findings += sub.findings
+
+    def positional_values(self, operands):
+        """引数を展開した値の並び。並びがずれうる語（展開できない分割・グロブ）の手前まで。"""
+        values = []
+        for a in operands:
+            if getattr(a, "globs", False) or BRACE_EXPANSION_RE.search(a):
+                break
+            value = self.expand(a)
+            # "$@" や "${arr[@]}" は何語に広がるか分からない
+            if value is None and "@" in a:
+                break
+            if getattr(a, "splits", False):
+                if value is None or any(c in value for c in GLOB_CHARS):
+                    break
+                values += value.split()
+            else:
+                values.append(value if value is not None else Partial(self.expand_prefix(a)) or None)
+        return values
+
+    def forget_positionals(self):
+        for name in self.vars:
+            if name.isdigit():
+                self.vars[name] = None
 
     def redirect_code(self, seg):
         """ヒアドキュメント・ヒアストリングで標準入力に渡す文字列。"""

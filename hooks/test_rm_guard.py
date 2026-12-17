@@ -167,6 +167,31 @@ class DecideTest(unittest.TestCase):
     def test_cd_to_made_directory(self):
         self.assertIsNone(self.decide(f"mkdir -p {self.tmp}/new/src/archive; cd {self.tmp}/new/src; rm -rf out"))
 
+    # bash -c に渡した引数は $0・$1… として読む
+    def test_shell_code_positional(self):
+        self.assertIsNone(self.decide(f"bash -c 'rm -rf \"$1/x\"' _ {self.tmp}"))
+
+    def test_shell_code_positional_via_variable(self):
+        script = (f"S={self.tmp} && cd {self.outside} && bash -c '\nset -euo pipefail\n"
+                  "S=$1; F=docs/a.md\nrm -rf \"$S/tree\"; mkdir -p \"$S/tree\"\n"
+                  "cd \"$S/tree\"; set +e; rm -f \"$F\"\n' _ \"$S\"")
+        self.assertIsNone(self.decide(script))
+
+    def test_shell_code_positional_braced(self):
+        self.assertIsNone(self.decide(f"sh -c 'rm -rf \"${{2}}/x\"' _ a {self.tmp}"))
+
+    def test_shell_code_dollar_zero(self):
+        self.assertIsNone(self.decide(f"bash -c 'rm -f \"$0\"' {self.tmp}/x"))
+
+    def test_shell_code_positional_split_value(self):
+        self.assertIsNone(self.decide(f"A='a {self.tmp}'; bash -c 'rm -rf \"$2/x\"' _ $A"))
+
+    def test_shell_code_positional_partial(self):
+        self.assertIsNone(self.decide(f"D={self.tmp}/x/$(date +%s); bash -c 'rm -rf \"$1\"' _ \"$D\""))
+
+    def test_shell_code_positional_in_substitution(self):
+        self.assertIsNone(self.decide(f"bash -c 'echo $(rm -f \"$1/x\")' _ {self.tmp}"))
+
     # 外側・判定できない・保護対象は確認
     def test_outside_file(self):
         self.assertEqual("ask", self.decide(f"rm -f {self.outside}/notes.txt"))
@@ -299,9 +324,42 @@ class DecideTest(unittest.TestCase):
     def test_cd_to_directory_made_elsewhere(self):
         self.assertEqual("ask", self.decide(f"mkdir -p {self.tmp}/new; cd tmp/build; rm -rf *"))
 
+    def test_shell_code_positional_outside(self):
+        self.assertEqual("ask", self.decide(f"bash -c 'rm -rf \"$1\"' _ {self.outside}/x"))
+
+    def test_shell_code_positional_missing(self):
+        self.assertEqual("ask", self.decide(f"bash -c 'rm -rf \"$2/x\"' _ {self.tmp}"))
+
+    def test_shell_code_positional_not_from_outer(self):
+        self.assertEqual("ask", self.decide(f"bash -c 'S=$1; bash -c \"rm -rf \\\"\\$1/x\\\"\"' _ {self.tmp}"))
+
+    def test_shell_code_positional_after_shift(self):
+        self.assertEqual("ask", self.decide(f"bash -c 'shift; rm -rf \"$1/x\"' _ {self.tmp}"))
+
+    def test_shell_code_positional_after_set(self):
+        self.assertIsNotNone(self.decide(f"bash -c 'set -- /etc; rm -rf \"$1/x\"' _ {self.tmp}"))
+
+    def test_shell_code_positional_in_function(self):
+        self.assertIsNotNone(self.decide(f"bash -c 'f() {{ rm -rf \"$1\"; }}; f ~' _ {self.tmp}"))
+
+    def test_shell_code_positional_after_glob(self):
+        self.assertEqual("ask", self.decide(f"bash -c 'rm -rf \"$2/x\"' _ * {self.tmp}"))
+
+    def test_shell_code_positional_after_unknown_split(self):
+        self.assertEqual("ask", self.decide(f"bash -c 'rm -rf \"$2/x\"' _ $(ls) {self.tmp}"))
+
+    def test_shell_code_positional_after_all_arguments(self):
+        self.assertEqual("ask", self.decide(f"bash -c 'rm -rf \"$2\"' _ \"$@\" {self.tmp}/x"))
+
+    def test_positional_at_top_level(self):
+        self.assertEqual("ask", self.decide('rm -rf "$1/x"'))
+
     # 致命的な対象は拒否
     def test_root(self):
         self.assertEqual("deny", self.decide("rm -rf /"))
+
+    def test_shell_code_positional_home(self):
+        self.assertEqual("deny", self.decide("bash -c 'rm -rf \"$1\"' _ ~"))
 
     def test_system_dir(self):
         self.assertEqual("deny", self.decide("rm -rf /usr"))
