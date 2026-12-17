@@ -254,13 +254,11 @@ class CurlAnalyzer(shellguard.Analyzer):
             if sends_file(name, expanded if expanded is not None else value, template):
                 sends.append(f"{name} {value}")
         for url in urls:
-            target = self.expand(url)
-            if target is None and not getattr(url, "splits", False):
-                target = closed_authority(self.expand_prefix(url))
-            if target is None:
+            targets = self.url_targets(url)
+            if targets is None:
                 unknown.append(f"宛先 {url} を解決できない")
-            elif not is_local(target, URL_SCHEMES, self.ctx.local_names):
-                external.append(target)
+            else:
+                external += [t for t in targets if not is_local(t, URL_SCHEMES, self.ctx.local_names)]
         if sends and external:
             self.add("deny", f"{'・'.join(sends)} でファイルを外部（{'・'.join(external)}）へ送る")
             return
@@ -268,6 +266,18 @@ class CurlAnalyzer(shellguard.Analyzer):
             self.add("ask", f"外部（{target}）へ接続する")
         if sends and location:
             self.add("ask", f"{'・'.join(sends)} をリダイレクト先へ送り直す可能性がある")
+
+    def url_targets(self, url):
+        """宛先の候補の一覧。ホスト部までが決まらない候補があれば None。"""
+        targets = []
+        for chosen in self.choices(url) or ():
+            target = self.expand(url, chosen)
+            if target is None and not getattr(url, "splits", False):
+                target = closed_authority(self.expand_prefix(url, chosen))
+            if target is None:
+                return None
+            targets.append(target)
+        return list(dict.fromkeys(targets)) or None
 
     def check_proxy(self, name, value, expanded, external, unknown):
         if value == "":

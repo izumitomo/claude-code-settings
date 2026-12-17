@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Bash の PreToolUse フック（rm・curl ガード）が共有する、コマンドの字句解析と判定の部品。"""
+import itertools
 import json
 import os
 import re
@@ -54,6 +55,10 @@ STDIN_PATHS = {"-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"}
 XARGS_VALUE_OPTS = {"-L", "-n", "-P", "-R", "-S", "-s", "-E", "-d", "-a", "-e"}
 FIND_EXEC = {"-exec", "-execdir", "-ok", "-okdir"}
 MAX_DEPTH = 5
+MAX_CHOICES = 64
+GLOB_CHARS = "*?["
+# for の語の先頭にあると、語がそのままの値にならない書き方（プロセス置換・zsh の =コマンド）
+LOOP_WORD_EXPANSIONS = PROCESS_PREFIXES + ("=",)
 
 
 def within(path, root):
@@ -79,14 +84,16 @@ def restore(text):
 
 
 class Word(str):
-    """字句解析した語。splits は引用符の外に展開（単語分割の対象）があるか。"""
+    """字句解析した語。splits は引用符の外に展開（単語分割の対象）が、globs はパス名展開の文字があるか。"""
 
     splits = False
+    globs = False
 
 
 def reword(old, text):
     word = Word(text)
     word.splits = getattr(old, "splits", False)
+    word.globs = getattr(old, "globs", False)
     return word
 
 
@@ -112,17 +119,18 @@ def lex(text, heredocs, i=0, nested=False):
     word = []
     in_word = False
     splits = False
+    globs = False
     pending = []
     depth = 0
     n = len(text)
 
     def flush():
-        nonlocal word, in_word, splits
+        nonlocal word, in_word, splits, globs
         if in_word:
             token = Word("".join(word))
-            token.splits = splits
+            token.splits, token.globs = splits, globs
             tokens.append(token)
-        word, in_word, splits = [], False, False
+        word, in_word, splits, globs = [], False, False, False
 
     while i < n:
         c = text[i]
@@ -188,6 +196,7 @@ def lex(text, heredocs, i=0, nested=False):
             word.append(c)
             in_word = True
             splits = splits or (c == "$" and re.match(r"[A-Za-z_=~^]", text[i + 1:i + 2]) is not None)
+            globs = globs or c in GLOB_CHARS
             i += 1
     if nested:
         raise ValueError(") が閉じていない")
@@ -369,6 +378,17 @@ def body_commands(body):
     return found
 
 
+def closing_loops(words):
+    """語の並びが閉じるループの数。done は、予約語として読まれる位置（先頭から続く予約語の中と ]] の直後）のものを数える。"""
+    count = 0
+    reserved = True
+    for w in words:
+        if reserved and w == "done":
+            count += 1
+        reserved = w in KEYWORDS or w == "]]"
+    return count
+
+
 def find_close(tokens, start):
     depth = 0
     for k in range(start, len(tokens)):
@@ -488,6 +508,15 @@ class Partial(str):
     """先頭だけが分かっている変数の値。"""
 
 
+class Choices(Partial):
+    """候補のどれかに決まる変数の値（for の変数）。先頭が分からない値としても扱える。"""
+
+    def __new__(cls, values):
+        self = super().__new__(cls, "")
+        self.values = tuple(values)
+        return self
+
+
 class Context:
     def __init__(self, home, work_roots, tmp_roots, env, local_names=frozenset()):
         self.home = home
@@ -564,6 +593,8 @@ class Analyzer:
         self.case_bases = []
         self.piped_closers = []
         self.open_braces = 0
+        self.loops = []
+        self.pending_loop = None
         self.findings = []
 
     def new_shared(self):
@@ -672,6 +703,8 @@ class Analyzer:
                 i += 1
         self.finish(seg, None)
         self.end_chain()
+        while self.loops:
+            self.leave_loop()
 
     def in_case_patterns(self):
         return bool(self.case_bases) and self.case_bases[-1] == len(self.stack)
@@ -686,6 +719,7 @@ class Analyzer:
         self.chain, self.chain_or = [], False
 
     def process(self, seg):
+        self.track_loop(seg.words)
         for w in seg.words + [t for _, t in seg.redirects if t]:
             self.analyze_inner(w)
             self.analyze_eval_flags(w)
@@ -810,7 +844,11 @@ class Analyzer:
             return
         if name in ("for", "select"):
             if args:
+                listed = name == "for" and args[1:2] == ["in"] and NAME_RE.match(args[0])
+                values = self.loop_values(args[2:]) if listed else None
                 self.forget(args[0], " ".join(args[2:]))
+                if values:
+                    self.pending_loop = (str(args[0]), values)
             return
         if name == "function":
             self.define_function(args, seg)
@@ -832,6 +870,41 @@ class Analyzer:
         elif name in SHELLS or name in ("source", "."):
             self.run_script(name, args, seg)
         self.handle(name, args, seg, prefix)
+
+    def loop_values(self, words):
+        """for の in に並ぶ語を、変数が取りうる値の一覧にする。値が決まらない語があれば None。"""
+        values = []
+        for w in words:
+            if getattr(w, "globs", False) or BRACE_EXPANSION_RE.search(w) or w.startswith(LOOP_WORD_EXPANSIONS):
+                return None
+            expanded = self.expand_all(w)
+            if expanded is None:
+                return None
+            if getattr(w, "splits", False):
+                if any(c in v for v in expanded for c in GLOB_CHARS):
+                    return None
+                expanded = [part for v in expanded for part in v.split()]
+            values += expanded
+        values = tuple(dict.fromkeys(values))
+        return values if len(values) <= MAX_CHOICES else None
+
+    def track_loop(self, words):
+        """do・done でループの本体への出入りを追う。for の変数は、本体の中でだけ値の候補を持つ。"""
+        if not words:
+            return
+        pending, self.pending_loop = self.pending_loop, None
+        if words[0] == "do":
+            name, values = pending or (None, ())
+            self.loops.append(name)
+            if name:
+                self.vars[name] = Choices(values)
+        for _ in range(min(closing_loops(words), len(self.loops))):
+            self.leave_loop()
+
+    def leave_loop(self):
+        name = self.loops.pop()
+        if name:
+            self.forget(name)
 
     def define_function(self, args, seg):
         if not args:
@@ -939,11 +1012,14 @@ class Analyzer:
                 out.append(a)
                 continue
             value = self.expand(a)
-            if value is None:
-                unresolved.append(a)
-                out.append(a)
-            else:
+            if value is not None:
                 out += value.split()
+                continue
+            # 値の候補を持つ変数は、どの候補でも 1 語のままなら語を分けずに残す
+            values = self.expand_all(a)
+            if values is None or any(v.split() != [v] for v in values):
+                unresolved.append(a)
+            out.append(a)
         return out, unresolved
 
     def assign(self, word, seg, uncertain):
@@ -978,15 +1054,17 @@ class Analyzer:
         target = self.resolve(rest[0] if rest else "~")
         self.cwd = target if target and (os.path.isdir(target) or seg.next_op == "&&") else None
 
-    def lookup(self, name):
+    def lookup(self, name, chosen=None):
+        if chosen and name in chosen:
+            return chosen[name]
         if name == "PWD":
             return self.cwd
         if name in self.vars:
             return self.vars[name]
         return self.ctx.env.get(name, " \t\n" if name == "IFS" else None)
 
-    def expand_prefix(self, word):
-        """語を先頭から展開し、解決できない部分の手前までを返す。"""
+    def expand_prefix(self, word, chosen=None):
+        """語を先頭から展開し、解決できない部分の手前までを返す。chosen は値の候補を持つ変数に当てる値。"""
         out = []
         pos = 0
         for m in VAR_RE.finditer(word):
@@ -995,7 +1073,7 @@ class Analyzer:
                 out.append(literal[:literal.index("$")])
                 return restore("".join(out))
             out.append(literal)
-            value = self.lookup(m.group(1) or m.group(2))
+            value = self.lookup(m.group(1) or m.group(2), chosen)
             if value is None or isinstance(value, Partial):
                 out.append(value or "")
                 return restore("".join(out))
@@ -1004,14 +1082,37 @@ class Analyzer:
         out.append(word[pos:].split("$", 1)[0])
         return restore("".join(out))
 
-    def expand(self, word):
+    def choices(self, word):
+        """語が参照する、値の候補を持つ変数の値の組み合わせ。組み合わせが多すぎれば None。"""
+        names = []
+        for m in VAR_RE.finditer(word):
+            name = m.group(1) or m.group(2)
+            if name not in names and isinstance(self.lookup(name), Choices):
+                names.append(name)
+        pools = [self.lookup(name).values for name in names]
+        total = 1
+        for pool in pools:
+            total *= len(pool)
+        if total > MAX_CHOICES:
+            return None
+        return [dict(zip(names, combo)) for combo in itertools.product(*pools)]
+
+    def expand_all(self, word):
+        """語の展開結果の候補を返す。値の候補を持つ変数は候補ごとに展開する。決まらないものがあれば None。"""
+        combos = self.choices(word)
+        if combos is None:
+            return None
+        out = [self.expand(word, chosen) for chosen in combos]
+        return None if None in out else list(dict.fromkeys(out))
+
+    def expand(self, word, chosen=None):
         if "$(" in word:
             return None
         unresolved = False
 
         def repl(m):
             nonlocal unresolved
-            value = self.lookup(m.group(1) or m.group(2))
+            value = self.lookup(m.group(1) or m.group(2), chosen)
             if value is None or isinstance(value, Partial):
                 unresolved = True
                 return ""
