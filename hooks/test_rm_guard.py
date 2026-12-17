@@ -96,6 +96,77 @@ class DecideTest(unittest.TestCase):
     def test_docker_exec_is_not_host_rm(self):
         self.assertIsNone(self.decide("docker exec app sh -c 'rm -rf /tmp/x'"))
 
+    # 削除対象の一部が決まらなくても、確定している先頭部分が作業・一時ディレクトリの中なら判定なし
+    def test_unknown_name_in_tmp_dir(self):
+        self.assertIsNone(self.decide(f'S={self.tmp}/scratch; rm -f "$S/plan-$e.txt"'))
+
+    def test_unknown_name_in_tmp_dir_unquoted(self):
+        self.assertIsNone(self.decide(f"S={self.tmp}/scratch; rm -f $S/plan-$e.txt"))
+
+    def test_unknown_name_with_suffix(self):
+        self.assertIsNone(self.decide(f'S={self.tmp}/scratch; rm -f "$S/$r.tgz" "$S/$r.err"'))
+
+    def test_pid_suffix_in_tmp_root(self):
+        self.assertIsNone(self.decide(f"rm -f {self.tmp}/x_$$"))
+
+    def test_unknown_name_in_work_subdir(self):
+        self.assertIsNone(self.decide('rm -rf "tmp/cache/$x"'))
+
+    def test_variable_with_unknown_tail(self):
+        self.assertIsNone(self.decide(f'for e in int stg; do D="{self.tmp}/logs-$e"; rm -rf "$D"; done'))
+
+    def test_substitution_tail_in_tmp_dir(self):
+        self.assertIsNone(self.decide(f'rm -f "{self.tmp}/scratch/$(date +%s).log"'))
+
+    def test_loop_variable_targets(self):
+        self.assertIsNone(self.decide('for f in a.txt sub/b.txt; do rm -f "$f"; done'))
+
+    def test_loop_variable_targets_unquoted(self):
+        self.assertIsNone(self.decide("for f in a.txt sub/b.txt; do rm -f $f; done"))
+
+    def test_mktemp_template_in_tmp(self):
+        self.assertIsNone(self.decide(f'H=$(mktemp -d "{self.tmp}/fake.XXXX"); rm -rf "$H"'))
+
+    def test_mktemp_template_with_suffix(self):
+        self.assertIsNone(self.decide(f'F=$(mktemp {self.tmp}/plan-XXXXXX.md); rm -f "$F"'))
+
+    def test_mktemp_template_with_variable(self):
+        self.assertIsNone(self.decide(f'S={self.tmp}/s; H=$(mktemp -d "$S/fake.XXXX"); rm -rf "$H"'))
+
+    # 関数を呼んでも、関数が書き換えない変数は覚えている
+    def test_function_call_keeps_variables(self):
+        self.assertIsNone(self.decide(f'S={self.tmp}/s; f() {{ echo hi; }}; f; rm -rf "$S/a.log"'))
+
+    def test_function_with_arguments_and_local(self):
+        self.assertIsNone(self.decide(
+            f'S={self.tmp}/s; g() {{ local x=$1; git -C "$x" status "$@"; }}; g a b; rm -rf "$S/a.log"'))
+
+    def test_zsh_function_without_semicolon(self):
+        self.assertIsNone(self.decide(f'S={self.tmp}/s; f() {{ echo hi }}; f; rm -rf "$S/a.log"'))
+
+    def test_function_keyword(self):
+        self.assertIsNone(self.decide(f'S={self.tmp}/s; function f {{ echo hi; }}; f; rm -rf "$S/a.log"'))
+
+    # メモリのファイルは判定なし
+    def test_memory_file(self):
+        self.assertIsNone(self.decide(f"rm {self.home}/.claude/projects/-x-proj/memory/note.md"))
+
+    def test_memory_files_after_cd(self):
+        memory = os.path.join(self.home, ".claude", "projects", "-x-proj", "memory")
+        os.makedirs(memory)
+        self.assertIsNone(self.decide(f"cd {memory} && rm a.md b.md"))
+
+    # find が見つけたものの削除は、起点が作業・一時ディレクトリの中なら判定なし
+    def test_find_exec_rm_in_work(self):
+        self.assertIsNone(self.decide("find . -name __pycache__ -type d -prune -exec rm -rf {} +"))
+
+    def test_find_exec_rm_in_tmp(self):
+        self.assertIsNone(self.decide(f"find {self.tmp}/x sub -name '*.log' -exec rm {{}} \\;"))
+
+    # 同じコマンドで作ったディレクトリへの cd は追う
+    def test_cd_to_made_directory(self):
+        self.assertIsNone(self.decide(f"mkdir -p {self.tmp}/new/src/archive; cd {self.tmp}/new/src; rm -rf out"))
+
     # 外側・判定できない・保護対象は確認
     def test_outside_file(self):
         self.assertEqual("ask", self.decide(f"rm -f {self.outside}/notes.txt"))
@@ -144,6 +215,89 @@ class DecideTest(unittest.TestCase):
 
     def test_unparsable_quote(self):
         self.assertEqual("ask", self.decide("rm -f 'foo"))
+
+    def test_unknown_name_under_work_root(self):
+        self.assertEqual("ask", self.decide('rm -rf "./$x"'))
+
+    def test_unknown_name_under_work_root_child(self):
+        self.assertEqual("ask", self.decide('rm -rf "console/$x"'))
+
+    def test_unknown_name_under_home(self):
+        self.assertEqual("ask", self.decide('rm -rf "$HOME/$x"'))
+
+    def test_unknown_name_under_tilde(self):
+        self.assertEqual("ask", self.decide('rm -rf ~/"$x"'))
+
+    def test_unknown_name_under_tmp_root(self):
+        self.assertEqual("ask", self.decide(f'rm -rf "{self.tmp}/$x"'))
+
+    def test_unknown_name_outside(self):
+        self.assertEqual("ask", self.decide(f'rm -f "{self.outside}/$x.txt"'))
+
+    def test_unknown_name_after_glob(self):
+        self.assertEqual("ask", self.decide(f'rm -rf {self.tmp}/*/"$x"'))
+
+    def test_unknown_env_file_name(self):
+        self.assertEqual("ask", self.decide('rm -f "config/.env$x"'))
+
+    def test_unknown_name_in_git_dir(self):
+        self.assertEqual("ask", self.decide('rm -rf ".git/hooks/$x"'))
+
+    def test_unknown_name_without_cwd(self):
+        self.assertEqual("ask", self.decide('cd "$SOMEWHERE"; rm -rf "build/$x"'))
+
+    def test_mktemp_template_outside(self):
+        self.assertEqual("ask", self.decide(f'H=$(mktemp -d "{self.outside}/fake.XXXX"); rm -rf "$H"'))
+
+    def test_function_assigning_variable(self):
+        self.assertEqual("ask", self.decide(f'S={self.tmp}/s; f() {{ S=$1; }}; f /; rm -rf "$S/a.log"'))
+
+    def test_function_reading_variable(self):
+        self.assertEqual("ask", self.decide(f'S={self.tmp}/s; f() {{ read -r S < x; }}; f; rm -rf "$S/a.log"'))
+
+    def test_function_with_eval(self):
+        self.assertEqual("ask", self.decide(f"S={self.tmp}/s; f() {{ eval \"$1\"; }}; f 'S=/'; rm -rf \"$S/a.log\""))
+
+    def test_function_running_arguments(self):
+        self.assertEqual("ask", self.decide(f'S={self.tmp}/s; run() {{ "$@"; }}; run eval S=/; rm -rf "$S/a.log"'))
+
+    def test_function_calling_function(self):
+        self.assertEqual("ask", self.decide(
+            f'S={self.tmp}/s; f() {{ g "$1"; }}; g() {{ S=$1; }}; f /; rm -rf "$S/a.log"'))
+
+    def test_function_without_braces(self):
+        self.assertEqual("ask", self.decide(f'S={self.tmp}/s; f() S=/; f; rm -rf "$S/a.log"'))
+
+    def test_memory_dir_itself(self):
+        self.assertEqual("ask", self.decide(f"rm -rf {self.home}/.claude/projects/-x-proj/memory"))
+
+    def test_session_file_next_to_memory(self):
+        self.assertEqual("ask", self.decide(f"rm {self.home}/.claude/projects/-x-proj/session.jsonl"))
+
+    def test_find_exec_rm_outside(self):
+        self.assertEqual("ask", self.decide(f"find {self.outside} -name '*.log' -exec rm {{}} +"))
+
+    def test_find_exec_rm_under_home(self):
+        self.assertEqual("ask", self.decide("find ~ -name '*.log' -exec rm {} +"))
+
+    def test_find_exec_rm_unknown_start(self):
+        self.assertEqual("ask", self.decide("find $DIR -name '*.log' -exec rm {} +"))
+
+    def test_find_exec_rm_following_links(self):
+        self.assertEqual("ask", self.decide("find -L sub -name '*.log' -exec rm {} +"))
+
+    def test_function_redefined(self):
+        self.assertEqual("ask", self.decide(
+            f'f() {{ S=/; }}; S={self.tmp}/s; f; f() {{ :; }}; rm -rf "$S/a.log"'))
+
+    def test_find_exec_rm_in_git_dir(self):
+        self.assertEqual("ask", self.decide("find .git -name '*.lock' -exec rm {} +"))
+
+    def test_find_exec_rm_mixed_starts(self):
+        self.assertEqual("ask", self.decide(f"find sub {self.outside} -name '*.log' -exec rm {{}} +"))
+
+    def test_cd_to_directory_made_elsewhere(self):
+        self.assertEqual("ask", self.decide(f"mkdir -p {self.tmp}/new; cd tmp/build; rm -rf *"))
 
     # 致命的な対象は拒否
     def test_root(self):
@@ -229,6 +383,15 @@ class DecideTest(unittest.TestCase):
 
     def test_timeout_wrapper(self):
         self.assertEqual("deny", self.decide("timeout 10 rm -rf ~"))
+
+    def test_loop_variable_target_is_home(self):
+        self.assertEqual("deny", self.decide('for d in build ~; do rm -rf "$d"; done'))
+
+    def test_find_exec_shell_code(self):
+        self.assertEqual("deny", self.decide("find . -name x -exec sh -c 'rm -rf ~' \\;"))
+
+    def test_find_exec_rm_with_literal_target(self):
+        self.assertEqual("deny", self.decide("find . -name x -exec rm -rf {} ~ +"))
 
     def test_deny_wins_over_ask(self):
         self.assertEqual("deny", self.decide(f"rm -f {self.outside}/a; rm -rf ~"))

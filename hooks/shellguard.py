@@ -38,6 +38,10 @@ GROUP_CLOSERS = {"{": "}", "if": "fi", "while": "done", "until": "done", "for": 
                  "case": "esac"}
 DECLARATIONS = {"export", "local", "declare", "typeset", "readonly"}
 VAR_WRITERS = {"read", "mapfile", "readarray", "unset", "getopts", "printf", "vared", "zparseopts"}
+# 引数に書いた名前の変数を書き換えるコマンドと、どの変数を書き換えるか読み取れないコマンド
+NAME_WRITERS = VAR_WRITERS | DECLARATIONS | {"for", "select", "let"}
+UNKNOWN_WRITERS = {"eval", "source", "."}
+ASSIGN_EXPANSION_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*):{0,2}=")
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 PYTHON_RE = re.compile(r"^python[0-9.]*$")
 # インタプリタごとの、コードを引数で受け取る短いオプションの文字と、値を取るオプション
@@ -398,6 +402,66 @@ def find_close(tokens, start):
     return len(tokens)
 
 
+def function_bodies(tokens):
+    """トークン列にある関数定義を (名前, 本体のトークン) で返す。本体の範囲を読み取れなければ本体は None。"""
+    found = []
+    for k, tok in enumerate(tokens):
+        if tok == "(" and tokens[k + 1:k + 2] == [")"] and k and tokens[k - 1] not in OPERATOR_SET:
+            name, start = tokens[k - 1], k + 2
+        elif tok == "function" and tokens[k + 1:k + 2] and tokens[k + 1] not in OPERATOR_SET:
+            name, start = tokens[k + 1], k + 2
+            if tokens[start:start + 2] == ["(", ")"]:
+                start += 2
+        else:
+            continue
+        while tokens[start:start + 1] == ["\n"]:
+            start += 1
+        body = None
+        if tokens[start:start + 1] == ["{"]:
+            depth = 0
+            for end in range(start, len(tokens)):
+                depth += {"{": 1, "}": -1}.get(tokens[end], 0)
+                if depth == 0:
+                    body = tokens[start + 1:end]
+                    break
+        elif tokens[start:start + 1] == ["("] and find_close(tokens, start) < len(tokens):
+            body = tokens[start + 1:find_close(tokens, start)]
+        found.append((str(name), body))
+    return found
+
+
+def body_writes(body):
+    """関数の本体が書き換えうる変数の名前と、本体が呼ぶコマンドの名前。読み取れなければ None。"""
+    names, commands = set(), set()
+    command = None
+    skip = False
+    for tok in body:
+        if skip:
+            skip = False
+        elif tok in REDIRECTS:
+            skip = True
+        elif tok in OPERATOR_SET:
+            command = None
+        else:
+            names.update(m.group(1) for m in ASSIGN_EXPANSION_RE.finditer(tok))
+            assigned = ASSIGN_RE.match(tok)
+            if command is None and assigned:
+                names.add(assigned.group(1))
+            elif command is None and tok not in KEYWORDS:
+                command = restore(tok)
+                if command in WRAPPERS or command == "env":
+                    command = None
+                elif "$" in command or command in UNKNOWN_WRITERS:
+                    return None
+                else:
+                    commands.add(command)
+            elif command in NAME_WRITERS:
+                arg = assigned.group(1) if assigned else tok
+                if NAME_RE.match(arg):
+                    names.add(str(arg))
+    return names, commands
+
+
 def script_source(name, args):
     """シェル・インタプリタ・source・eval がコードをどこから読むかを (種類, 値) で返す。対象外は None。"""
     if name in SHELLS:
@@ -586,7 +650,8 @@ class Analyzer:
         self.raw = dict(raw or {})
         self.depth = depth
         self.shared = self.new_shared() if shared is None else shared
-        self.state = {"heredocs": {}, "functions": set(), "aliases": {}} if state is None else state
+        self.state = ({"heredocs": {}, "functions": set(), "aliases": {}, "writes": {}, "made_dirs": set()}
+                      if state is None else state)
         self.stack = []
         self.chain = []
         self.chain_or = False
@@ -651,6 +716,12 @@ class Analyzer:
             self.sub_analyze(text)
 
     def walk(self, tokens, piped=False):
+        for name, body in function_bodies(tokens):
+            # 同じ名前の定義が複数あれば、どれが呼ばれてもよいように合わせる
+            writes = body_writes(body) if body is not None else None
+            known = self.state["writes"].get(name, (set(), set()))
+            self.state["writes"][name] = (None if writes is None or known is None
+                                          else (known[0] | writes[0], known[1] | writes[1]))
         seg = Segment(piped=piped)
         i = 0
         while i < len(tokens):
@@ -854,7 +925,11 @@ class Analyzer:
             self.define_function(args, seg)
             return
         if name in self.state["functions"]:
-            self.forget_all()
+            writes = self.function_writes(name)
+            if writes is None:
+                self.forget_all()
+            for written in writes or ():
+                self.forget(written)
             return
         if name in ("xargs", "find"):
             self.run_executed(name, args, seg)
@@ -869,7 +944,28 @@ class Analyzer:
                     self.forget(a)
         elif name in SHELLS or name in ("source", "."):
             self.run_script(name, args, seg)
+        elif name == "mkdir":
+            made = (self.resolve(a) for a in args if not a.startswith("-"))
+            self.state["made_dirs"].update(p for p in made if p)
         self.handle(name, args, seg, prefix)
+
+    def function_writes(self, name, seen=None):
+        """関数の呼び出しで書き換わりうる変数の名前。読み取れなければ None。"""
+        seen = set() if seen is None else seen
+        if name in seen:
+            return set()
+        seen.add(name)
+        entry = self.state["writes"].get(name)
+        if entry is None:
+            return None
+        names = set(entry[0])
+        for command in entry[1]:
+            if command in self.state["functions"] or command in self.state["writes"]:
+                inner = self.function_writes(command, seen)
+                if inner is None:
+                    return None
+                names |= inner
+        return names
 
     def loop_values(self, words):
         """for の in に並ぶ語を、変数が取りうる値の一覧にする。値が決まらない語があれば None。"""
@@ -921,7 +1017,11 @@ class Analyzer:
             sub = Segment(words, piped=seg.piped)
             self.process(sub)
             if sub.name == self.TARGET:
-                self.add("ask", f"{name} 経由の {self.TARGET} は引数を判定できない")
+                self.executed_target(name)
+
+    def executed_target(self, name):
+        """xargs・find が対象のコマンドを実行するときの判定。差し込まれる引数は分からない。"""
+        self.add("ask", f"{name} 経由の {self.TARGET} は引数を判定できない")
 
     def run_script(self, name, args, seg):
         source = script_source(name, args)
@@ -1011,12 +1111,11 @@ class Analyzer:
             if not getattr(a, "splits", False):
                 out.append(a)
                 continue
-            value = self.expand(a)
-            if value is not None:
-                out += value.split()
-                continue
-            # 値の候補を持つ変数は、どの候補でも 1 語のままなら語を分けずに残す
             values = self.expand_all(a)
+            if values is not None and len(values) == 1:
+                out += values[0].split()
+                continue
+            # 候補が複数ある語は、どの候補でも 1 語のままなら分けずに残す
             if values is None or any(v.split() != [v] for v in values):
                 unresolved.append(a)
             out.append(a)
@@ -1033,9 +1132,26 @@ class Analyzer:
             self.vars[name] = os.path.join(self.ctx.env.get("TMPDIR") or "/tmp", "mktemp.XXXXXXXX")
         else:
             out = self.expand(value)
-            self.vars[name] = out if out is not None else Partial(self.expand_prefix(value)) or None
+            if out is None:
+                out = Partial(self.mktemp_prefix(value) or self.expand_prefix(value)) or None
+            self.vars[name] = out
         if seg.prev_op == "&&" and defined:
             self.chain.append(name)
+
+    def mktemp_prefix(self, value):
+        """$(mktemp [-d] テンプレート) が作るパスのうち、確定している先頭部分。それ以外の値は None。"""
+        if not (value.startswith("$(") and value.endswith(")")):
+            return None
+        try:
+            tokens, _ = lex(value[2:-1], {})
+        except (ValueError, RecursionError):
+            return None
+        if tokens[:1] != ["mktemp"] or any(t in OPERATOR_SET for t in tokens):
+            return None
+        templates = [t for t in tokens[1:] if not re.fullmatch(r"-[dqu]+", t)]
+        if len(templates) != 1 or templates[0].startswith("-"):
+            return None
+        return re.sub(r"XXX+[^/]*$", "", self.expand_prefix(templates[0])) or None
 
     def forget(self, name, raw=None):
         self.vars[name] = None
@@ -1052,7 +1168,8 @@ class Analyzer:
             return
         rest = [a for a in args if not a.startswith("-")]
         target = self.resolve(rest[0] if rest else "~")
-        self.cwd = target if target and (os.path.isdir(target) or seg.next_op == "&&") else None
+        exists = target and (os.path.isdir(target) or any(within(made, target) for made in self.state["made_dirs"]))
+        self.cwd = target if target and (exists or seg.next_op == "&&") else None
 
     def lookup(self, name, chosen=None):
         if chosen and name in chosen:
@@ -1128,15 +1245,24 @@ class Analyzer:
             return None
         return out
 
-    def resolve(self, word):
-        out = self.expand(word)
-        if out is None:
-            return None
-        if not os.path.isabs(out):
+    def absolute(self, path):
+        if not os.path.isabs(path):
             if self.cwd is None:
                 return None
-            out = os.path.join(self.cwd, out)
-        return os.path.normpath(out)
+            path = os.path.join(self.cwd, path)
+        return os.path.normpath(path)
+
+    def resolve(self, word):
+        out = self.expand(word)
+        return None if out is None else self.absolute(out)
+
+    def resolve_all(self, word):
+        """語が指すパスの候補。決まらないものがあれば None。"""
+        values = self.expand_all(word)
+        if values is None:
+            return None
+        paths = [self.absolute(v) for v in values]
+        return None if None in paths else paths
 
 
 def decide(analyzer_cls, command, cwd, ctx):

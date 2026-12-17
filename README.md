@@ -107,7 +107,7 @@ Configuration file that controls Claude Code behavior:
 #### Hook Configuration (`hooks`)
 
 **PreToolUse** (Checks before Bash commands run)
-- `hooks/rm_guard.py`: Resolves `rm` targets. Passes inside the working and temp directories, asks outside them, and denies `/`, home, system directories and working directories themselves
+- `hooks/rm_guard.py`: Resolves `rm` targets. Passes inside the working and temp directories and Claude's memory directories (`~/.claude/projects/*/memory/`), asks outside them, and denies `/`, home, system directories and working directories themselves. A target that cannot be fully resolved still passes when its known leading part is inside those directories
 - `hooks/curl_guard.py`: Passes `curl` over http/https to `localhost`, `*.localhost`, `127.0.0.0/8`, `[::1]`, `0.0.0.0` and names that `/etc/hosts` maps to loopback, asks for other destinations, and denies running fetched content (`| sh`, `bash <(curl …)`, `eval "$(curl …)"`, etc.) and sending files to other hosts (`-d @file`, `-F name=@file`, `-T file`, etc.)
 - `hooks/shellguard.py`: Shell parser shared by both hooks
 - If a hook exits abnormally, the command asks for confirmation
