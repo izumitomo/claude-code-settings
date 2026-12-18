@@ -144,6 +144,10 @@ Configuration file that controls Claude Code behavior:
 | `/marp`         | Marp presentation creation command                 |
 | `/textlint`     | File proofreading and correction with textlint     |
 
+### Session Monitor (tools/claude-sessions/, skills/session-sweep/)
+
+Shows Claude Code sessions that have stopped and are waiting (everything that is not busy), with how long each has waited, in the tmux status line and pane borders, the macOS menu bar (SwiftBar) and a local page at http://127.0.0.1:47817/. Sessions waiting for a permission or an answer come first, in magenta. Pane borders also show the current topic, made by Haiku from the latest conversation at most once an hour. After confirmation, from the page or with the `/session-sweep` skill, a session can be renamed from its content and ended, or ended with its transcript moved to the Trash. Setup, limits and tests: [tools/claude-sessions/README.md](tools/claude-sessions/README.md).
+
 ## Setup
 
 ### 1. Clone the Repository
