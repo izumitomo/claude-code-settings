@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import collections
 import datetime
+import fcntl
 import glob
 import hmac
 import json
@@ -35,6 +36,8 @@ JOBS_DIR = os.path.join(CLAUDE_DIR, "jobs")
 CACHE_DIR = os.path.join(HOME, ".cache", "claude-sessions")
 SNAPSHOT_PATH = os.path.join(CACHE_DIR, "state.json")
 TOPICS_PATH = os.path.join(CACHE_DIR, "topics.json")
+HOLDS_PATH = os.path.join(CACHE_DIR, "holds.json")  # 保留（見たうえで置いておくと決めた待ち）
+HOLD_FORGET_MS = 30 * 24 * 60 * 60 * 1000
 NAMING_DIR = os.path.join(CACHE_DIR, "naming")  # 名前・話題を作る claude -p を動かすフォルダー
 TOPIC_INTERVAL_MS = 60 * 60 * 1000  # 話題を作り直す間隔（その間に会話が動いたときだけ）
 TOPIC_RETRY_MS = 10 * 60 * 1000  # 話題がまだ無いセッションを試し直す間隔
@@ -64,6 +67,7 @@ TOPIC_PROMPT = (
 # 確認待ち（権限の確認や質問への答えを待っている）の色。ほかの状態（黄: 待ち、赤: 3 日超、灰: 作業中）と
 # 見分けやすいマゼンタにし、3 日を超えても赤で上書きしない
 PERM_FG, PERM_BG, PERM_HEX = "colour231", "colour163", "#c026d3"
+HOLD_FG, HOLD_BG = "colour252", "colour240"  # 保留は目立たせない
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 DIM = re.compile(r"\x1b\[2m.*?(?:\x1b\[(?:0|22)m|$)")
@@ -253,7 +257,10 @@ def location(cwd):
     return os.path.basename(cwd) or cwd
 
 
-def build_sessions(agents, registry, info_fn, job_fn, now_ms, stale_ms=STALE_MS):
+def build_sessions(agents, registry, info_fn, job_fn, now_ms, stale_ms=STALE_MS, holds=None):
+    """holds: session_id → {"at", "basis"}。basis（保留にしたときの待ち始めの時刻）が今と同じなら保留。
+    会話が動くと待ち始めの時刻が変わるので、保留は外れる。"""
+    holds = holds or {}
     out = []
     seen = set()
     for a in agents:
@@ -295,11 +302,13 @@ def build_sessions(agents, registry, info_fn, job_fn, now_ms, stale_ms=STALE_MS)
                 state = "idle"
                 since = info.get("last_activity") or reg.get("statusUpdatedAt") or a.get("startedAt")
         s["state"] = state
+        s["since"] = since
+        s["held"] = since is not None and (holds.get(sid) or {}).get("basis") == since
         s["waited_ms"] = None if since is None else max(0, now_ms - since)
         s["stale"] = s["waited_ms"] is not None and s["waited_ms"] >= stale_ms
         out.append(s)
-    # 確認待ち → 待ち（待ちの長い順）→ 作業中
-    out.sort(key=lambda s: (s["state"] == "working", s["state"] != "waiting", -(s["waited_ms"] or 0)))
+    # 確認待ち → 待ち（待ちの長い順）→ 保留 → 作業中
+    out.sort(key=lambda s: (s["state"] == "working", s["held"], s["state"] != "waiting", -(s["waited_ms"] or 0)))
     return out
 
 
@@ -356,7 +365,7 @@ def snapshot():
     reg = load_registry()
     agents = run_agents_json(reg)
     t = now_ms()
-    return {"generated_at": t, "sessions": build_sessions(agents, reg, _cache.info, load_job, t)}
+    return {"generated_at": t, "sessions": build_sessions(agents, reg, _cache.info, load_job, t, holds=load_holds())}
 
 
 def find_session(session_id, snap=None):
@@ -399,9 +408,11 @@ def safe_tmux(text):
 
 
 def render_status_line(sessions, max_items=8):
-    waiting = [s for s in sessions if s["state"] != "working"]
+    waiting = [s for s in sessions if s["state"] != "working" and not s.get("held")]
+    held = sum(1 for s in sessions if s["state"] != "working" and s.get("held"))
+    held_tag = f" │ #[fg=colour244]保留 {held}#[default]" if held else ""
     if not waiting:
-        return "Claude: 待ちなし"
+        return "Claude: 待ちなし" + held_tag
     parts = []
     for s in waiting[:max_items]:
         where = s.get("tmux_session")
@@ -415,7 +426,7 @@ def render_status_line(sessions, max_items=8):
     tail = f" │ ほか {more} 件" if more > 0 else ""
     perm = sum(1 for s in waiting if s["state"] == "waiting")
     head = f"⏳ {len(waiting)}件" + (f" #[fg={PERM_FG},bg={PERM_BG},bold] 確認待ち {perm} #[default]" if perm else "")
-    return head + " │ " + " │ ".join(parts) + tail
+    return head + " │ " + " │ ".join(parts) + tail + held_tag
 
 
 def pane_labels(sessions, topics=None):
@@ -427,6 +438,11 @@ def pane_labels(sessions, topics=None):
             continue
         if s["state"] == "working":
             text, fg, bg = "作業中", "colour250", "colour238"
+        elif s.get("held"):
+            kind = "保留・確認待ち" if s["state"] == "waiting" else "保留"
+            text, fg, bg = f"{kind} {fmt_duration(s['waited_ms'])}", HOLD_FG, HOLD_BG
+            if s["stale"]:
+                fg, bg = "colour231", "colour196"
         elif s["state"] == "waiting":
             text, fg, bg = f"確認待ち {fmt_duration(s['waited_ms'])}", PERM_FG, PERM_BG
         else:
@@ -566,6 +582,45 @@ def excerpt_for(session_id, path=None, tail_sizes=(TAIL_BYTES, TAIL_BYTES_MAX)):
         if any(is_human_prompt(e) for e in tail):
             break
     return naming_excerpt(read_head_entries(path), tail)
+
+
+# ---- 保留 ----
+
+def load_holds(path=HOLDS_PATH):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {sid: e for sid, e in data.items()
+            if isinstance(e, dict) and isinstance(e.get("at"), int) and isinstance(e.get("basis"), int)}
+
+
+def set_hold(session, held, path=HOLDS_PATH, now=None):
+    """保留にする・外す。保留は、待ち始めの時刻が変わる（会話が動く）まで続く。"""
+    name = session.get("name") or session["session_id"][:8]
+    if held and (session.get("state") == "working" or session.get("since") is None):
+        return False, f"作業中なので保留にできません: {name}"
+    now = now_ms() if now is None else now
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".lock", "w") as lock:  # CLI（tmux のキー）と管理画面から同時に書いても消えないように
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        holds = {sid: e for sid, e in load_holds(path).items() if now - e["at"] < HOLD_FORGET_MS}
+        if held:
+            holds[session["session_id"]] = {"at": now, "basis": session["since"]}
+        else:
+            holds.pop(session["session_id"], None)
+        write_json(path, holds)
+    return True, (f"保留にしました（会話が動くまで）: {name}" if held else f"保留を外しました: {name}")
+
+
+def toggle_hold_pane(pane, snap, path=HOLDS_PATH, now=None):
+    s = next((x for x in snap.get("sessions") or [] if x.get("pane") == pane), None)
+    if not s:
+        return False, "このペインに Claude のセッションがありません"
+    return set_hold(s, not s.get("held"), path=path, now=now)
 
 
 # ---- ペインの上端に出す「いまの話題」 ----
@@ -892,27 +947,34 @@ def render_swiftbar(snap, now_ms, script=SCRIPT_PATH, port=PORT):
         return "\n".join(["⏳? | color=gray", "---", "一覧の更新が止まっています（常駐が動いていないかもしれません）",
                           f"管理画面を開く | href={url}"])
     sessions = snap.get("sessions") or []
-    waiting = [s for s in sessions if s["state"] != "working"]
-    working = len(sessions) - len(waiting)
-    stale = any(s["stale"] for s in waiting)
+    waiting = [s for s in sessions if s["state"] != "working" and not s.get("held")]
+    held = [s for s in sessions if s["state"] != "working" and s.get("held")]
+    working = len(sessions) - len(waiting) - len(held)
+    stale = any(s["stale"] for s in waiting + held)
     perm = sum(1 for s in waiting if s["state"] == "waiting")
     title = f"⏳{len(waiting)}" + (f" 確認{perm}" if perm else "")
     title_color = PERM_HEX if perm else ("#e5484d" if stale else None)
     lines = [title + (f" | color={title_color}" if title_color else ""), "---"]
-    for s in waiting:
+    def item(s, color):
         label = f"{fmt_duration(s['waited_ms'])}  {swiftbar_text(clip(s['name'], 30))} — {swiftbar_text(s.get('location', ''))}"
         attrs = []
         if s.get("pane"):
             attrs.append(f"bash=/usr/bin/python3 param1=-I param2={script} param3=jump param4={s['session_id']} terminal=false")
         else:
             attrs.append(f"href={url}#{s['session_id']}")
-        if s["state"] == "waiting":
-            attrs.append(f"color={PERM_HEX}")
-        elif s["stale"]:
-            attrs.append("color=#e5484d")
-        lines.append(label + " | " + " ".join(attrs))
+        if color:
+            attrs.append(f"color={color}")
+        return label + " | " + " ".join(attrs)
+
+    for s in waiting:
+        lines.append(item(s, PERM_HEX if s["state"] == "waiting" else ("#e5484d" if s["stale"] else None)))
     if not waiting:
         lines.append("待っているセッションはありません | color=gray")
+    if held:
+        lines.append("---")
+        lines.append(f"保留 {len(held)} 件 | color=gray")
+        for s in held:
+            lines.append(item(s, "#e5484d" if s["stale"] else "gray"))
     lines.append("---")
     if working:
         lines.append(f"作業中 {working} 件 | color=gray")
@@ -925,7 +987,7 @@ def render_swiftbar(snap, now_ms, script=SCRIPT_PATH, port=PORT):
 def refresh(painter=None):
     snap = snapshot()
     write_snapshot(snap)
-    (painter or TmuxPainter()).apply(snap["sessions"])
+    (painter or TmuxPainter()).apply(snap["sessions"], TopicKeeper().topics())  # 話題は常駐が作ったものを出す
     return snap
 
 
@@ -934,7 +996,8 @@ def print_table(sessions):
         waited = "-" if s["waited_ms"] is None else fmt_duration(s["waited_ms"])
         where = s.get("pane") or s.get("bg_id") or "-"
         mark = "!" if s["stale"] else " "
-        print(f"{mark}{waited:>7}  {s['state']:<8} {where:<9} {clip(s['name'], 30):<30}  {s['location']}")
+        state = s["state"] + ("/保留" if s.get("held") else "")
+        print(f"{mark}{waited:>7}  {state:<8} {where:<9} {clip(s['name'], 30):<30}  {s['location']}")
         if s["state"] != "working" and s["last_text"]:
             print(f"           └ {clip(one_line(s['last_text']), 100)}")
 
@@ -962,6 +1025,12 @@ def main(argv=None):
     pe.add_argument("session_id")
     pe.add_argument("--name")
     pe.add_argument("--delete", action="store_true", help="名前を付けずに終え、会話の記録をゴミ箱へ移す")
+    ph = sub.add_parser("hold", help="保留にする（会話が動くまで）")
+    ph.add_argument("session_id")
+    ph.add_argument("--off", action="store_true", help="保留を外す")
+    pp = sub.add_parser("hold-pane", help="tmux のペインのセッションの保留を切り替える（tmux のキーから呼ぶ）")
+    pp.add_argument("pane")
+    pp.add_argument("--client", help="結果を出す tmux のクライアント")
     sub.add_parser("refresh", help="一覧を作り直し、tmux の表示とキャッシュを更新する")
     sub.add_parser("swiftbar", help="SwiftBar 用の出力")
     ps = sub.add_parser("serve", help="管理画面と定期更新")
@@ -983,6 +1052,10 @@ def main(argv=None):
     if args.cmd == "refresh":
         refresh()
         return 0
+    if args.cmd == "hold-pane":
+        ok, message = toggle_hold_pane(args.pane, snapshot())
+        tmux_run(["display-message"] + (["-c", args.client] if args.client else []) + ["-d", "3000", safe_tmux(message)])
+        return 0 if ok else 1
     if args.cmd == "serve":
         sys.path.insert(0, os.path.dirname(SCRIPT_PATH))
         import web
@@ -1003,6 +1076,13 @@ def main(argv=None):
             return 1
         print(propose_name(text))
         return 0
+    if args.cmd == "hold":
+        if not s:
+            print("セッションが見つかりません", file=sys.stderr)
+            return 1
+        ok, message = set_hold(s, not args.off)
+        print(message, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
     if args.cmd == "jump":
         if not s or not jump_to(s):
             print("移れるペインがありません", file=sys.stderr)

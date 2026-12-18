@@ -146,7 +146,7 @@ Configuration file that controls Claude Code behavior:
 
 ### Session Monitor (tools/claude-sessions/, skills/session-sweep/)
 
-Shows Claude Code sessions that have stopped and are waiting (everything that is not busy), with how long each has waited, in the tmux status line and pane borders, the macOS menu bar (SwiftBar) and a local page at http://127.0.0.1:47817/. Sessions waiting for a permission or an answer come first, in magenta. Pane borders also show the current topic, made by Haiku from the latest conversation at most once an hour. After confirmation, from the page or with the `/session-sweep` skill, a session can be renamed from its content and ended, or ended with its transcript moved to the Trash. Setup, limits and tests: [tools/claude-sessions/README.md](tools/claude-sessions/README.md).
+Shows Claude Code sessions that have stopped and are waiting (everything that is not busy), with how long each has waited, in the tmux status line and pane borders, the macOS menu bar (SwiftBar) and a local page at http://127.0.0.1:47817/. Sessions waiting for a permission or an answer come first, in magenta. A session you have looked at can be put on hold (`prefix h` in its pane, or the page) until its conversation moves; held sessions are listed apart and not counted. Pane borders also show the current topic, made by Haiku from the latest conversation at most once an hour. After confirmation, from the page or with the `/session-sweep` skill, a session can be renamed from its content and ended, or ended with its transcript moved to the Trash. Setup, limits and tests: [tools/claude-sessions/README.md](tools/claude-sessions/README.md).
 
 ## Setup
 

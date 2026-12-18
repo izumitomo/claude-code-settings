@@ -120,6 +120,10 @@ def make_handler(state, token, port):
                     if not text:
                         return self._json(200, {"ok": False, "message": "会話の記録が見つかりません"})
                     return self._json(200, {"ok": True, "name": cs.propose_name(text)})
+                if self.path == "/api/hold":
+                    ok, message = cs.set_hold(s, body.get("hold") is True)
+                    state.wake.set()
+                    return self._json(200, {"ok": ok, "message": message})
                 if self.path == "/api/end":
                     result = cs.end_session(s["session_id"], body.get("name"), delete=body.get("delete") is True)
                     state.wake.set()
@@ -159,7 +163,7 @@ PAGE = r"""<!DOCTYPE html>
 <meta name="token" content="__TOKEN__">
 <title>Claude セッション</title>
 <style>
-  :root { --bg:#f7f7f5; --card:#fff; --fg:#1f2328; --muted:#6b7075; --line:#e4e4e0; --wait:#f5b800; --perm:#c026d3; --stale:#e5484d; --work:#8b949e; --accent:#2f6feb; }
+  :root { --bg:#f7f7f5; --card:#fff; --fg:#1f2328; --muted:#6b7075; --line:#e4e4e0; --wait:#f5b800; --perm:#c026d3; --stale:#e5484d; --work:#8b949e; --hold:#7d8590; --accent:#2f6feb; }
   @media (prefers-color-scheme: dark) { :root { --bg:#16181b; --card:#1e2125; --fg:#e6e6e3; --muted:#9aa0a6; --line:#2c3036; --accent:#5b8def; --perm:#d946ef; } }
   * { box-sizing:border-box; }
   body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.5 -apple-system, "Hiragino Sans", sans-serif; }
@@ -174,12 +178,15 @@ PAGE = r"""<!DOCTYPE html>
   .row { background:var(--card); border:1px solid var(--line); border-left:6px solid var(--wait); border-radius:8px; padding:12px 14px; display:grid; grid-template-columns:96px 1fr auto; gap:4px 16px; }
   .row.waiting { border-left-color:var(--perm); border-color:var(--perm); border-left-width:6px; background:color-mix(in srgb, var(--perm) 9%, var(--card)); }
   .row.waiting .waited { color:var(--perm); }
+  .row.held { border-color:var(--line); border-left-color:var(--hold); background:var(--card); opacity:.8; }
+  .row.held .waited { color:var(--muted); }
   .row.stale { border-left-color:var(--stale); }
   .row.working { border-left-color:var(--work); opacity:.65; }
   .waited { font-size:20px; font-weight:600; font-variant-numeric:tabular-nums; grid-row:span 3; }
   .row.stale .waited { color:var(--stale); }
   .badge { display:inline-block; font-size:12px; padding:0 6px; border-radius:4px; border:1px solid var(--line); color:var(--muted); margin-left:6px; vertical-align:1px; }
   .badge.perm { background:var(--perm); border-color:var(--perm); color:#fff; font-weight:600; }
+  .badge.hold { background:var(--hold); border-color:var(--hold); color:#fff; }
   .name { font-weight:600; }
   .head { min-width:0; overflow-wrap:anywhere; }
   .where { color:var(--muted); font-size:12px; }
@@ -244,6 +251,14 @@ function endable(s) {
   return s.state === 'idle' && !!s.pane;
 }
 
+// 保留: 見たうえで置いておくと決めた待ち。会話が動く（待ち始めの時刻が変わる）と外れる
+const flashes = new Map();
+async function hold(s, on) {
+  const r = await post('/api/hold', { session_id:s.session_id, hold:on });
+  if (r.ok) flashes.delete(s.session_id); else flashes.set(s.session_id, r.message || '保留を切り替えられませんでした');
+  await load();
+}
+
 async function openRename(s) {
   editors.set(s.session_id, { mode:'rename', name:'', busy:true, msg:'名前の案を作っています…', ok:true }); render();
   const r = await post('/api/propose', { session_id:s.session_id });
@@ -277,17 +292,21 @@ function confirmText(s, mode) {
 
 function row(s) {
   const ed = editors.get(s.session_id);
-  // 確認待ちは 3 日を超えても確認待ちの色のまま（赤で上書きしない）
-  const div = el('div', 'row ' + s.state + (s.stale && s.state !== 'working' && s.state !== 'waiting' ? ' stale' : ''));
+  // 確認待ちは 3 日を超えても確認待ちの色のまま（赤で上書きしない）。保留は 3 日を超えたら終える候補として赤
+  const stale = s.stale && s.state !== 'working' && (s.state !== 'waiting' || s.held);
+  const div = el('div', 'row ' + s.state + (s.held ? ' held' : '') + (stale ? ' stale' : ''));
   div.id = s.session_id;
   div.append(el('div', 'waited', s.state === 'working' ? '' : fmt(s.waited_ms)));
   const head = el('div', 'head');
-  head.append(el('span', 'name', s.name), el('span', 'badge' + (s.state === 'waiting' ? ' perm' : ''), STATE_LABEL[s.state] || s.state));
+  head.append(el('span', 'name', s.name));
+  if (s.held) head.append(el('span', 'badge hold', '保留'));
+  head.append(el('span', 'badge' + (s.state === 'waiting' && !s.held ? ' perm' : ''), STATE_LABEL[s.state] || s.state));
   if (s.waiting_for) head.append(el('span', 'badge', s.waiting_for));
   head.append(el('div', 'where', [s.location, s.pane ? 'tmux ' + s.tmux_session + ' ' + s.pane : (s.bg_id ? 'bg ' + s.bg_id : 'tmux の外')].join(' · ')));
   div.append(head);
   const actions = el('div', 'actions');
   if (s.pane) actions.append(button('移動', '', () => post('/api/jump', { session_id:s.session_id })));
+  if (s.state !== 'working' && !ed) actions.append(button(s.held ? '保留を外す' : '保留', '', () => hold(s, !s.held)));
   if (endable(s) && !ed) {
     if (s.kind === 'background') actions.append(button('止めて一覧から外す…', '', () => openConfirm(s, 'stop')));
     else actions.append(button('名前を付けて終える…', '', () => openRename(s)));
@@ -300,6 +319,7 @@ function row(s) {
     div.append(t);
   }
   if (s.last_prompt && s.state !== 'working') div.append(el('div', 'prompt', '最後の依頼: ' + s.last_prompt.replace(/\s+/g, ' ')));
+  if (flashes.has(s.session_id) && !ed) div.append(el('div', 'msg ng', flashes.get(s.session_id)));
   if (ed) {
     const box = el('div', 'editor');
     if (ed.mode === 'rename') {
@@ -321,12 +341,14 @@ function render() {
   const focused = document.activeElement && document.activeElement.id;
   const list = document.getElementById('list');
   list.replaceChildren();
-  const waiting = sessions.filter(s => s.state !== 'working');
+  const active = sessions.filter(s => s.state !== 'working' && !s.held);
+  const held = sessions.filter(s => s.state !== 'working' && s.held);
   const working = sessions.filter(s => s.state === 'working');
-  if (!waiting.length) list.append(el('div', 'empty', '止まって待っているセッションはありません。'));
-  waiting.forEach(s => list.append(row(s)));
+  if (!active.length) list.append(el('div', 'empty', held.length ? 'まだ見ていない待ちはありません。' : '止まって待っているセッションはありません。'));
+  active.forEach(s => list.append(row(s)));
   // 終えたあとで一覧から消えたものも、結果が読めるように残す
   editors.forEach((ed, id) => { if (ed.done && !sessions.some(s => s.session_id === id)) { const d = el('div', 'row'); d.append(el('div', 'waited', '✓'), el('div', 'msg', ed.msg), button('閉じる', '', () => { editors.delete(id); render(); })); list.append(d); } });
+  if (held.length) { list.append(el('div', 'section', '保留中（会話が動くと外れます）')); held.forEach(s => list.append(row(s))); }
   if (working.length) { list.append(el('div', 'section', '作業中')); working.forEach(s => list.append(row(s))); }
   if (focused) { const f = document.getElementById(focused); if (f) { f.focus(); if (f.setSelectionRange) f.setSelectionRange(f.value.length, f.value.length); } }
 }
@@ -336,12 +358,14 @@ async function load() {
     const r = await fetch('/api/sessions'); const snap = await r.json();
     sessions = snap.sessions || [];
     const waiting = sessions.filter(s => s.state !== 'working');
+    const active = waiting.filter(s => !s.held);
     const stale = waiting.filter(s => s.stale).length;
     const sum = document.getElementById('summary'); sum.replaceChildren();
-    const perm = waiting.filter(s => s.state === 'waiting').length;
+    const perm = active.filter(s => s.state === 'waiting').length;
     if (perm) sum.append(el('span', 'pm', '確認待ち ' + perm + ' 件'), ' · ');
-    sum.append('待ち ', el('b', '', String(waiting.length)), ' 件');
+    sum.append('待ち ', el('b', '', String(active.length)), ' 件');
     if (stale) sum.append('（', el('span', 'st', '3 日超 ' + stale + ' 件'), '）');
+    if (waiting.length > active.length) sum.append(' · 保留 ' + (waiting.length - active.length) + ' 件');
     sum.append(' · 作業中 ' + (sessions.length - waiting.length) + ' 件 · 更新 ' + new Date(snap.generated_at).toLocaleTimeString('ja-JP'));
     const typing = document.activeElement && document.activeElement.tagName === 'INPUT';
     if (!typing) render();

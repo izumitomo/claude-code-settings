@@ -18,7 +18,8 @@ description: >
 1. 一覧を取る: `/usr/bin/python3 -I CS list --json`
    - `state`: `working`（作業中）、`idle`（待ち）、`waiting`（権限の確認や質問の画面）、background は `blocked` などの状態名
    - `waited_ms`: 最後に会話が動いてからの時間。`stale` が true なら 3 日以上
-2. 待っているもの（`working` 以外）を、待ちの長い順に短く見せる（待ち時間・名前・場所・`last_text` の要点 1 行）。
+   - `held`: ユーザーが見たうえで置いておくと決めた「保留」。会話が動くと外れる
+2. 待っているもの（`working` 以外）を短く見せる（待ち時間・名前・場所・`last_text` の要点 1 行）。順は確認待ち → 待ち（長い順）→ 保留で、保留は別に分けて見せる。
 3. 終える候補を決める。ユーザーの指定（日数、名前、全部など）があればそれに従い、無ければ `stale` のものにする。次は候補にしない。
    - `working` と `waiting`
    - 自分自身（`pane` が環境変数 `TMUX_PANE` と同じもの）

@@ -140,10 +140,36 @@ def registry(sid, tmux="1:@1.%5", status_updated=NOW - 10 * MIN, pid=100):
 
 
 class BuildSessionsTest(unittest.TestCase):
-    def build(self, agents, reg, infos=None, jobs=None):
+    def build(self, agents, reg, infos=None, jobs=None, holds=None):
         infos = infos or {}
         return cs.build_sessions(agents, reg, lambda sid: infos.get(sid, cs.EMPTY_INFO),
-                                 lambda sid: (jobs or {}).get(sid), NOW)
+                                 lambda sid: (jobs or {}).get(sid), NOW, holds=holds)
+
+    def test_hold_lasts_until_the_conversation_moves(self):
+        info = {"a": dict(cs.EMPTY_INFO, last_activity=NOW - HOUR)}
+        held = self.build([interactive("a", "idle")], {"a": registry("a")}, info,
+                          holds={"a": {"at": NOW - MIN, "basis": NOW - HOUR}})
+        self.assertTrue(held[0]["held"])
+        self.assertEqual(held[0]["since"], NOW - HOUR)
+        moved = self.build([interactive("a", "idle")], {"a": registry("a")}, info,
+                           holds={"a": {"at": NOW - 2 * HOUR, "basis": NOW - 3 * HOUR}})
+        self.assertFalse(moved[0]["held"])
+
+    def test_confirmation_can_be_held(self):
+        out = self.build([interactive("p", "waiting")], {"p": registry("p", status_updated=NOW - 5 * MIN)},
+                         holds={"p": {"at": NOW - MIN, "basis": NOW - 5 * MIN}})
+        self.assertTrue(out[0]["held"])
+
+    def test_working_is_never_held(self):
+        out = self.build([interactive("w", "busy")], {"w": registry("w")}, holds={"w": {"at": NOW, "basis": None}})
+        self.assertFalse(out[0]["held"])
+
+    def test_held_comes_after_unheld_and_before_working(self):
+        out = self.build([interactive("hp", "waiting"), interactive("i", "idle"), interactive("w", "busy")],
+                         {"hp": registry("hp", status_updated=NOW - MIN), "i": registry("i", status_updated=NOW - MIN),
+                          "w": registry("w")},
+                         holds={"hp": {"at": NOW, "basis": NOW - MIN}})
+        self.assertEqual([s["session_id"] for s in out], ["i", "hp", "w"])
 
     def test_idle_waits_since_last_conversation(self):
         out = self.build([interactive("a", "idle")], {"a": registry("a", status_updated=NOW - MIN)},
@@ -257,6 +283,29 @@ class RenderTest(unittest.TestCase):
         labels = cs.pane_labels([sess("p", state="waiting", waited=4 * DAY, stale=True, pane="%5")])
         self.assertEqual((labels["%5"]["fg"], labels["%5"]["bg"]), (cs.PERM_FG, cs.PERM_BG))
 
+    def test_status_line_leaves_held_out_and_counts_them(self):
+        line = cs.render_status_line([sess("i", waited=MIN, name="見ていない"),
+                                      dict(sess("h", waited=HOUR, name="置いておく"), held=True)])
+        self.assertIn("⏳ 1件", line)
+        self.assertNotIn("置いておく", line)
+        self.assertIn("保留 1", line)
+
+    def test_status_line_with_only_held(self):
+        line = cs.render_status_line([dict(sess("h", waited=HOUR), held=True)])
+        self.assertIn("待ちなし", line)
+        self.assertIn("保留 1", line)
+
+    def test_held_pane_labels(self):
+        labels = cs.pane_labels([dict(sess("a", waited=2 * HOUR, pane="%5"), held=True),
+                                 dict(sess("b", state="waiting", waited=3 * MIN, pane="%6"), held=True),
+                                 dict(sess("c", waited=4 * DAY, stale=True, pane="%7"), held=True),
+                                 dict(sess("d", state="waiting", waited=4 * DAY, stale=True, pane="%8"), held=True)])
+        self.assertEqual(labels["%5"]["text"], "保留 2h00m")
+        self.assertEqual(labels["%5"]["bg"], cs.HOLD_BG)
+        self.assertEqual(labels["%6"]["text"], "保留・確認待ち 3m")
+        self.assertEqual(labels["%7"]["bg"], "colour196")  # 3 日超は終える候補として赤
+        self.assertEqual(labels["%8"]["bg"], "colour196")  # 保留にした確認待ちも同じ
+
     def test_pane_labels(self):
         labels = cs.pane_labels([sess("a", waited=2 * HOUR + 12 * MIN, pane="%5"),
                                  sess("b", state="working", pane="%6"),
@@ -364,6 +413,47 @@ class TopicTest(unittest.TestCase):
 
         cs.propose_name("抜粋", run=run, cwd="/tmp/x", prompt=cs.TOPIC_PROMPT)
         self.assertEqual(calls[0][calls[0].index("--system-prompt") + 1], cs.TOPIC_PROMPT)
+
+
+class HoldTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.path = os.path.join(self.tmp, "holds.json")
+
+    def test_set_and_clear(self):
+        s = dict(sess("a"), since=NOW - HOUR, held=False)
+        ok, _ = cs.set_hold(s, True, path=self.path, now=NOW)
+        self.assertTrue(ok)
+        self.assertEqual(cs.load_holds(self.path), {"a": {"at": NOW, "basis": NOW - HOUR}})
+        ok, _ = cs.set_hold(dict(s, held=True), False, path=self.path, now=NOW)
+        self.assertTrue(ok)
+        self.assertEqual(cs.load_holds(self.path), {})
+
+    def test_working_cannot_be_held(self):
+        ok, message = cs.set_hold(dict(sess("w", state="working"), since=None), True, path=self.path, now=NOW)
+        self.assertFalse(ok)
+        self.assertIn("作業中", message)
+        self.assertEqual(cs.load_holds(self.path), {})
+
+    def test_forgets_old_holds_when_writing(self):
+        cs.write_json(self.path, {"old": {"at": NOW - 31 * DAY, "basis": 1}, "keep": {"at": NOW - DAY, "basis": 2}})
+        cs.set_hold(dict(sess("a"), since=NOW), True, path=self.path, now=NOW)
+        self.assertEqual(set(cs.load_holds(self.path)), {"keep", "a"})
+
+    def test_toggle_by_pane(self):
+        snap = {"sessions": [dict(sess("a", pane="%5"), since=NOW - HOUR, held=False)]}
+        ok, message = cs.toggle_hold_pane("%5", snap, path=self.path, now=NOW)
+        self.assertTrue(ok)
+        self.assertIn("保留にしました", message)
+        snap["sessions"][0]["held"] = True
+        ok, message = cs.toggle_hold_pane("%5", snap, path=self.path, now=NOW)
+        self.assertIn("保留を外しました", message)
+        self.assertEqual(cs.load_holds(self.path), {})
+
+    def test_toggle_pane_without_session(self):
+        ok, message = cs.toggle_hold_pane("%9", {"sessions": []}, path=self.path, now=NOW)
+        self.assertFalse(ok)
 
 
 class InputBoxTest(unittest.TestCase):
@@ -847,6 +937,18 @@ class SwiftBarTest(unittest.TestCase):
         self.assertIn("確認1", lines[0])
         self.assertIn(f"color={cs.PERM_HEX}", lines[0])  # 3 日超の赤より確認待ちを優先する
         self.assertIn(f"color={cs.PERM_HEX}", next(l for l in lines if "確認 —" in l))
+
+    def test_held_are_listed_apart_and_not_counted(self):
+        snap = {"generated_at": NOW, "sessions": [
+            dict(sess("i", waited=MIN, name="見ていない"), location="CHTalent"),
+            dict(sess("h", waited=HOUR, name="置いておく"), location="CHTalent", held=True),
+        ]}
+        lines = cs.render_swiftbar(snap, now_ms=NOW + 1000, script="/p", port=1).splitlines()
+        self.assertTrue(lines[0].startswith("⏳1"))
+        held_at = next(i for i, l in enumerate(lines) if l.startswith("保留 1 件"))
+        self.assertLess(next(i for i, l in enumerate(lines) if "見ていない" in l), held_at)
+        self.assertIn("置いておく", lines[held_at + 1])
+        self.assertIn("param3=jump param4=h", lines[held_at + 1])
 
     def test_stale_snapshot_is_flagged(self):
         out = cs.render_swiftbar({"generated_at": NOW, "sessions": []}, now_ms=NOW + 10 * MIN,
