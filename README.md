@@ -101,16 +101,16 @@ Configuration file that controls Claude Code behavior:
 - Dangerous commands: `sudo`, `wget`, `nc`
 - Security related: Reading `.env.*` files, `id_rsa`, etc.
 - Direct database operations: `psql`, `mysql`, etc.
+- Catastrophic `rm`: a target of `/`, `/*`, or home written as `~`, `$HOME`, `"$HOME"` or `/Users/yu` (bare, with a trailing `/`, or with `/*`) at any argument position, and `rm --no-preserve-root`
 
-`rm` and `curl` are allowed and checked by the PreToolUse hooks below.
+`rm` and `curl` are allowed.
 
 #### Hook Configuration (`hooks`)
 
-**PreToolUse** (Checks before Bash commands run)
+**Guard scripts in `hooks/`** (register under `hooks.PreToolUse` with the `Bash` matcher to use)
 - `hooks/rm_guard.py`: Resolves `rm` targets. Passes inside the working and temp directories and Claude's memory directories (`~/.claude/projects/*/memory/`), asks outside them, and denies `/`, home, system directories and working directories themselves. A target that cannot be fully resolved still passes when its known leading part is inside those directories
 - `hooks/curl_guard.py`: Passes `curl` over http/https to `localhost`, `*.localhost`, `127.0.0.0/8`, `[::1]`, `0.0.0.0` and names that `/etc/hosts` maps to loopback, asks for other destinations, and denies running fetched content (`| sh`, `bash <(curl …)`, `eval "$(curl …)"`, etc.) and sending files to other hosts (`-d @file`, `-F name=@file`, `-T file`, etc.)
 - `hooks/shellguard.py`: Shell parser shared by both hooks
-- If a hook exits abnormally, the command asks for confirmation
 - Tests: `/usr/bin/python3 -I hooks/test_rm_guard.py`, `/usr/bin/python3 -I hooks/test_curl_guard.py`
 
 **PostToolUse** (Automatic processing after tool use)
@@ -146,7 +146,7 @@ Configuration file that controls Claude Code behavior:
 
 ### Session Monitor (tools/claude-sessions/, skills/session-sweep/)
 
-Shows Claude Code sessions that have stopped and are waiting (everything that is not busy), with how long each has waited, in the tmux status line and pane borders, the macOS menu bar (SwiftBar) and a local page at http://127.0.0.1:47817/. Sessions waiting for a permission or an answer come first, in magenta. A session you have looked at can be put on hold (`prefix h` in its pane, or the page) until its conversation moves; held sessions are listed apart and not counted. Pane borders also show the current topic, made by Haiku from the latest conversation at most once an hour. After confirmation, from the page or with the `/session-sweep` skill, a session can be renamed from its content and ended, or ended with its transcript moved to the Trash. Setup, limits and tests: [tools/claude-sessions/README.md](tools/claude-sessions/README.md).
+Shows Claude Code sessions that have stopped and are waiting (everything that is not busy), with how long each has waited, in the tmux status line and pane borders, the macOS menu bar (SwiftBar) and a local page at http://127.0.0.1:47817/. Sessions waiting for a permission or an answer come first, in magenta. A session you have looked at can be put on hold (`prefix h` in its pane, or the page) until its conversation moves; held sessions are listed apart and not counted. Pane borders also show what each session is mainly working on, named by Haiku from its longer requests at most once an hour. After confirmation, from the page or with the `/session-sweep` skill, a session can be renamed from its content and ended, or ended with its transcript moved to the Trash. Setup, limits and tests: [tools/claude-sessions/README.md](tools/claude-sessions/README.md).
 
 ## Setup
 

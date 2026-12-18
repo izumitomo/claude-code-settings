@@ -353,18 +353,18 @@ class TopicTest(unittest.TestCase):
         return cs.TopicKeeper(path or os.path.join(self.tmp, "topics.json"), make=make, now=lambda: NOW)
 
     def test_update_stores_topic_and_persists(self):
-        k = self.keeper(lambda s: "いまの話題")
+        k = self.keeper(lambda s, prev: "いまの話題")
         k.update([self.topic_sess("a", activity=NOW - 2 * MIN)])
         self.assertEqual(k.topics()["a"], "いまの話題")
-        again = cs.TopicKeeper(k.path, make=lambda s: self.fail("作り直さない"), now=lambda: NOW)
+        again = cs.TopicKeeper(k.path, make=lambda s, prev: self.fail("作り直さない"), now=lambda: NOW)
         again.update([self.topic_sess("a", activity=NOW - 2 * MIN)])
         self.assertEqual(again.topics()["a"], "いまの話題")
 
     def test_failure_keeps_previous_topic(self):
-        k = self.keeper(lambda s: "最初の話題")
+        k = self.keeper(lambda s, prev: "最初の話題")
         k.update([self.topic_sess("a", activity=NOW - 3 * HOUR)])
 
-        def broken(s):
+        def broken(s, prev):
             raise RuntimeError("API Error")
 
         later = cs.TopicKeeper(k.path, make=broken, now=lambda: NOW + 2 * HOUR)
@@ -375,19 +375,27 @@ class TopicTest(unittest.TestCase):
         self.assertEqual(len(cs.topics_due([self.topic_sess("a", activity=NOW + HOUR)], later.entries, NOW + 3 * HOUR)), 1)
 
     def test_empty_excerpt_is_not_retried_until_conversation_moves(self):
-        k = self.keeper(lambda s: None)
+        k = self.keeper(lambda s, prev: None)
         k.update([self.topic_sess("a", activity=NOW - MIN)])
         self.assertNotIn("a", k.topics())
         self.assertEqual(cs.topics_due([self.topic_sess("a", activity=NOW - MIN)], k.entries, NOW + HOUR), [])
 
     def test_forgets_ended_sessions_after_a_week(self):
-        k = self.keeper(lambda s: "話題")
+        k = self.keeper(lambda s, prev: "話題")
         k.entries = {"gone": {"topic": "x", "at": NOW - 8 * DAY, "basis": 0},
                      "live": {"topic": "z", "at": NOW - 8 * DAY, "basis": NOW},
                      "recent": {"topic": "y", "at": NOW - DAY, "basis": 0}}
         k.update([self.topic_sess("live", activity=NOW)])
         self.assertEqual(set(k.entries), {"live", "recent"})
         self.assertEqual(k.topics()["live"], "z")  # 作り直さずに残す
+
+    def test_previous_topic_is_passed_on(self):
+        seen = []
+        k = self.keeper(lambda s, prev: seen.append(prev) or "二つ目")
+        k.entries = {"a": {"topic": "一つ目", "at": NOW - 2 * HOUR, "basis": NOW - 3 * HOUR}}
+        k.update([self.topic_sess("a", activity=NOW - MIN)])
+        self.assertEqual(seen, ["一つ目"])
+        self.assertEqual(k.topics()["a"], "二つ目")
 
     def test_pane_labels_carry_topic(self):
         labels = cs.pane_labels([sess("a", pane="%5"), sess("b", pane="%6")], {"a": "いまの話題"})
@@ -525,6 +533,101 @@ class NamingExcerptTest(unittest.TestCase):
     def test_is_bounded(self):
         head = [human("あ" * 10000, NOW)]
         self.assertLessEqual(len(cs.naming_excerpt(head, [], limit=2000)), 2100)
+
+
+def write_jsonl(test, entries):
+    tmp = tempfile.mkdtemp()
+    test.addCleanup(shutil.rmtree, tmp)
+    path = os.path.join(tmp, "s.jsonl")
+    with open(path, "w") as f:
+        f.write("\n".join(json.dumps(e, ensure_ascii=False) for e in entries) + "\n")
+    return path
+
+
+class ThemeTest(unittest.TestCase):
+    """ペインの名前は「このセッションが主に取り組んでいること」。短い返事は材料にしない。"""
+
+    def test_long_prompts_skip_short_replies_and_repeats(self):
+        a, b = "tmux のペインと Claude のセッションを再起動のあとに戻したい", "復元のときに zsh の履歴へテスト行が残るのを直してほしい"
+        path = write_jsonl(self, [human(a, NOW - 5 * HOUR), assistant("了解", NOW - 5 * HOUR),
+                                  human("はい", NOW - 4 * HOUR), human("pushして", NOW - 3 * HOUR),
+                                  human(a, NOW - 2 * HOUR), human(b, NOW - HOUR), assistant("直しました", NOW - MIN)])
+        self.assertEqual(cs.long_prompts(path), [a, b])
+
+    def test_excerpt_has_first_and_newest_long_prompts(self):
+        prompts = ["最初の依頼 " + "あ" * 30] + [f"依頼 {i} " + "い" * 30 for i in range(1, 11)]
+        text = cs.theme_excerpt(prompts, "最後の発言 " + "う" * 400, "今の名前", budget=200)
+        self.assertIn("今の名前: 今の名前", text)
+        self.assertIn("最初の依頼", text)
+        self.assertIn("依頼 10", text)
+        self.assertIn("依頼 9", text)
+        self.assertIn("依頼 7 ", text)
+        self.assertNotIn("依頼 6 ", text)  # 予算（200 字）で 4 件まで
+        self.assertIn("途中は省略", text)
+        self.assertLess(text.index("依頼 9"), text.index("依頼 10"))  # 古い順
+        self.assertNotIn("う" * 250, text)  # 最後の発言は冒頭だけ
+
+    def test_excerpt_caps_recent_prompts(self):
+        prompts = [f"依頼 {i:02d} " + "い" * 30 for i in range(30)]
+        text = cs.theme_excerpt(prompts, "", "名前")
+        self.assertEqual(text.count("\n- "), 1 + cs.THEME_RECENT_MAX)
+
+    def test_clean_topic(self):
+        self.assertEqual(cs.clean_topic("セッション管理の仕組みづくり（未返信・放置セッションの検出と整理）"), "セッション管理の仕組みづくり")
+        self.assertEqual(cs.clean_topic("「tmux の復元」"), "tmux の復元")
+        self.assertEqual(cs.clean_topic("「tmux の復元（手順の整備）」"), "tmux の復元")
+        self.assertIsNone(cs.clean_topic("Claude Codeセッションの名前を生成する係として、このタスクだけを行います"))
+        self.assertIsNone(cs.clean_topic(""))
+        # 英字は全角の半分の幅なので、字数ではなく表示の幅で測る
+        self.assertEqual(cs.clean_topic("Claude/Codex間のagents・skills整理"), "Claude/Codex間のagents・skills整理")
+
+    def test_peer_session_messages_are_not_human_prompts(self):
+        e = {"type": "user", "isSidechain": False, "timestamp": iso(NOW), "userType": "external",
+             "message": {"role": "user", "content": "Another Claude session sent a message: <teammate-message teammate_id=\"x\">{}</teammate-message>"}}
+        self.assertFalse(cs.is_human_prompt(e))
+        e["message"]["content"] = "origin の無い古い形式の、人が打った依頼"
+        self.assertTrue(cs.is_human_prompt(e))
+
+    def test_make_topic_passes_previous_name_and_rejects_long_names(self):
+        path = write_jsonl(self, [human("tmux のペインと Claude のセッションを再起動のあとに戻したい", NOW - HOUR),
+                                  assistant("戻せるようにしました", NOW - MIN)])
+        calls = []
+
+        def run(result):
+            def _run(cmd, stdin, cwd):
+                calls.append((cmd, stdin))
+                return json.dumps({"result": result, "is_error": False})
+            return _run
+
+        s = dict(sess("a"), name="Claude の付けた名前")
+        self.assertEqual(cs.make_topic(s, "前の名前", path=path, run=run("tmux の復元"), cwd="/tmp"), "tmux の復元")
+        cmd, stdin = calls[0]
+        self.assertIn("今の名前: 前の名前", stdin)
+        self.assertEqual(cmd[cmd.index("--system-prompt") + 1], cs.TOPIC_PROMPT)
+        self.assertIn("今の名前: Claude の付けた名前", (cs.make_topic(s, None, path=path, run=run("x"), cwd="/tmp"), calls[1][1])[1])
+        with self.assertRaises(RuntimeError):
+            cs.make_topic(s, "前の名前", path=path, run=run("あ" * 30), cwd="/tmp")
+
+    def test_make_topic_without_long_prompts(self):
+        path = write_jsonl(self, [human("はい", NOW - HOUR)])
+        self.assertIsNone(cs.make_topic(dict(sess("a")), None, path=path, run=lambda *a: self.fail("呼ばない"), cwd="/tmp"))
+
+
+class TranscriptCacheTest(unittest.TestCase):
+    def test_keeps_last_prompt_beyond_the_tail(self):
+        """ツールの出力が大きいと、最後の依頼が末尾の読み取り範囲より手前になる。一度見つけたら覚えておく。"""
+        path = write_jsonl(self, [human("最初の依頼", NOW - 2 * HOUR), human("直近の依頼", NOW - HOUR),
+                                  assistant("x" * 3000, NOW - MIN)])
+        cache = cs.TranscriptCache(tail=1000, tail_max=100000)
+        cache.paths["s"] = path
+        self.assertEqual(cache.info("s")["last_prompt"], "直近の依頼")
+        cache.tail_max = 1000  # もう広げて読めなくても、覚えている
+        with open(path, "a") as f:
+            f.write(json.dumps(assistant("y" * 3000, NOW), ensure_ascii=False) + "\n")
+        self.assertEqual(cache.info("s")["last_prompt"], "直近の依頼")
+        with open(path, "a") as f:
+            f.write(json.dumps(human("新しい依頼", NOW), ensure_ascii=False) + "\n")
+        self.assertEqual(cache.info("s")["last_prompt"], "新しい依頼")
 
 
 class ExcerptForTest(unittest.TestCase):
