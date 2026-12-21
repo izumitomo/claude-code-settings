@@ -12,6 +12,7 @@ The configuration files in this repository are designed to be placed under `~/.c
 claude-code-settings/
 ├── CLAUDE.md          # Global user guidelines for ~/.claude/ placement
 ├── settings.json      # Claude Code configuration file
+├── statusline.sh      # Status line: account, model, context usage, tokens
 ├── commands/          # Custom command definitions
 │   ├── code-review.md    # Execute code review with detailed analysis
 │   ├── d-search.md       # Deep codebase analysis using gemini-cli
@@ -144,6 +145,10 @@ Configuration file that controls Claude Code behavior:
 | `/marp`         | Marp presentation creation command                 |
 | `/textlint`     | File proofreading and correction with textlint     |
 
+### statusline.sh
+
+The status line command that `settings.json` runs. It shows the account first, then the model, context usage, input and output tokens, and the remaining context. The account is named from the `CLAUDE_CONFIG_DIR` the session was started with: `main` (white on blue) without it or with `~/.claude`, `alpha` (black on yellow) with `~/.claude-alpha`, and the directory name without `.claude-` (white on grey) otherwise. `settings.json` refers to it as `~/.claude/statusline.sh`, so link it there.
+
 ### Session Monitor (tools/claude-sessions/, skills/session-sweep/)
 
 Shows Claude Code sessions that have stopped and are waiting (everything that is not busy), with how long each has waited, in the tmux status line and pane borders, the macOS menu bar (SwiftBar) and a local page at http://127.0.0.1:47817/. Sessions waiting for a permission or an answer come first, in magenta. A session you have looked at can be put on hold (`prefix h` in its pane, or the page) until its conversation moves; held sessions are listed apart and not counted. Pane borders also show what each session is mainly working on, named by Haiku from its longer requests at most once an hour. After confirmation, from the page or with the `/session-sweep` skill, a session can be renamed from its content and ended, or ended with its transcript moved to the Trash. Setup, limits and tests: [tools/claude-sessions/README.md](tools/claude-sessions/README.md).
@@ -166,6 +171,7 @@ You can either copy the repository contents to `~/.claude/` or create a symbolic
 # Copy configuration files to ~/.claude/ directory
 cp CLAUDE.md ~/.claude/
 cp settings.json ~/.claude/
+cp statusline.sh ~/.claude/
 cp .textlintrc.json ~/.claude/
 cp -r commands ~/.claude/
 cp -r symlinks ~/.claude/
@@ -178,6 +184,7 @@ ln -s /path/to/claude-code-settings ~/.claude/claude-code-settings
 # Then link individual files
 ln -s ~/.claude/claude-code-settings/CLAUDE.md ~/.claude/
 ln -s ~/.claude/claude-code-settings/settings.json ~/.claude/
+ln -s ~/.claude/claude-code-settings/statusline.sh ~/.claude/
 ln -s ~/.claude/claude-code-settings/commands ~/.claude/
 ```
 
