@@ -19,6 +19,13 @@ INTERVAL_S = 3
 TOPIC_CHECK_S = 60  # 話題の作り直しが要るかを確かめる間隔（作り直すのは 1 時間に 1 回まで）
 MAX_BODY = 10 * 1024
 
+# ブラウザーのタブで見分けるための favicon。待ちの色（黄）の地に砂時計（メニューバーの ⏳ に合わせる）
+FAVICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+<rect width="32" height="32" rx="7" fill="#f5b800"/>
+<path fill="#1f2328" d="M8.5 5.5h15v3.5h-15zM8.5 23h15v3.5h-15zM10.5 9h11L16 16.5zM16 15.5L21.5 23h-11z"/>
+</svg>
+"""
+
 
 class State:
     def __init__(self):
@@ -78,7 +85,7 @@ def make_handler(state, token, port):
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Content-Security-Policy",
                              "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-                             "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+                             "img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
             self.end_headers()
             self.wfile.write(data)
 
@@ -91,6 +98,8 @@ def make_handler(state, token, port):
                 return self._json(403, {"error": why})
             if self.path == "/" or self.path.startswith("/#"):
                 return self._send(200, PAGE.replace("__TOKEN__", token), "text/html; charset=utf-8")
+            if self.path == "/favicon.svg":
+                return self._send(200, FAVICON, "image/svg+xml")
             if self.path == "/api/sessions":
                 return self._json(200, state.get())
             return self._json(404, {"error": "not found"})
@@ -162,6 +171,7 @@ PAGE = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="token" content="__TOKEN__">
 <title>Claude セッション</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <style>
   :root { --bg:#f7f7f5; --card:#fff; --fg:#1f2328; --muted:#6b7075; --line:#e4e4e0; --wait:#f5b800; --perm:#c026d3; --stale:#e5484d; --work:#8b949e; --hold:#7d8590; --accent:#2f6feb; }
   @media (prefers-color-scheme: dark) { :root { --bg:#16181b; --card:#1e2125; --fg:#e6e6e3; --muted:#9aa0a6; --line:#2c3036; --accent:#5b8def; --perm:#d946ef; } }

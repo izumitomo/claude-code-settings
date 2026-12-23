@@ -1,11 +1,18 @@
 """claude_sessions.py のテスト。実行: /usr/bin/python3 -I ~/work/claude-code-settings/tools/claude-sessions/test_claude_sessions.py"""
+import contextlib
+import http.client
+import http.server
 import importlib.util
+import io
 import json
 import os
 import shutil
+import sys
 import tempfile
+import threading
 import types
 import unittest
+import xml.etree.ElementTree
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("claude_sessions", os.path.join(HERE, "claude_sessions.py"))
@@ -1186,6 +1193,47 @@ class AccountsTest(unittest.TestCase):
         os.makedirs(os.path.join(self.alpha, "projects"))
         self.assertEqual(cs.projects_dirs([self.main, self.alpha]),
                          [os.path.join(self.main, "projects"), os.path.join(self.alpha, "projects")])
+
+
+def load_web():
+    """web.py は claude_sessions を import するので、読み込み済みのものを渡してから読む。"""
+    sys.modules.setdefault("claude_sessions", cs)
+    web_spec = importlib.util.spec_from_file_location("claude_sessions_web", os.path.join(HERE, "web.py"))
+    web = importlib.util.module_from_spec(web_spec)
+    web_spec.loader.exec_module(web)
+    return web
+
+
+class WebTest(unittest.TestCase):
+    """管理画面。空いているポートで本物のサーバーを動かして確かめる。"""
+
+    def setUp(self):
+        self.web = load_web()
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), None)
+        self.port = self.httpd.server_port
+        self.httpd.RequestHandlerClass = self.web.make_handler(self.web.State(), "token", self.port)
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
+
+    def get(self, path):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(conn.close)
+        with contextlib.redirect_stderr(io.StringIO()):  # 受け付けのログをテストの出力に混ぜない
+            conn.request("GET", path)
+            response = conn.getresponse()
+            return response, response.read().decode("utf-8")
+
+    def test_favicon_is_served_as_svg(self):
+        response, body = self.get("/favicon.svg")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.getheader("Content-Type"), "image/svg+xml")
+        self.assertEqual(xml.etree.ElementTree.fromstring(body).tag, "{http://www.w3.org/2000/svg}svg")
+
+    def test_page_links_the_favicon_and_csp_allows_it(self):
+        response, body = self.get("/")
+        self.assertIn('<link rel="icon" href="/favicon.svg" type="image/svg+xml">', body)
+        self.assertIn("img-src 'self'", response.getheader("Content-Security-Policy"))
 
 
 if __name__ == "__main__":
