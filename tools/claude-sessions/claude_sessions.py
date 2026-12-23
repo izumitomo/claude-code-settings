@@ -4,11 +4,12 @@
 止まっている = 作業中（busy）でないもの全部。待ち時間は、最後に会話が動いた時刻から数える。
 長く止まっているものは、中身から名前を付けて（/rename）終える（/exit）。
 
-読むもの:
+読むもの（アカウントごと。アカウントは設定のディレクトリで分かれ、既定の ~/.claude と、CLAUDE_CONFIG_DIR に
+指定して起動する ~/.claude-* がある）:
 - `claude agents --json`（文書にある、スクリプト向けの一覧）
-- ~/.claude/sessions/<pid>.json（tmux のペインと状態の変わった時刻。非公開の形式）
-- ~/.claude/projects/*/<session-id>.jsonl（会話の記録。非公開の形式で、版ごとに変わりうる）
-- ~/.claude/jobs/<id>/state.json（background のセッション。非公開の形式）
+- <設定のディレクトリ>/sessions/<pid>.json（tmux のペインと状態の変わった時刻。非公開の形式）
+- <設定のディレクトリ>/projects/*/<session-id>.jsonl（会話の記録。非公開の形式で、版ごとに変わりうる）
+- <設定のディレクトリ>/jobs/<id>/state.json（background のセッション。非公開の形式）
 
 使い方は README.md。テスト: /usr/bin/python3 -I test_claude_sessions.py
 """
@@ -30,10 +31,7 @@ import time
 import unicodedata
 
 HOME = os.path.expanduser("~")
-CLAUDE_DIR = os.path.join(HOME, ".claude")
-SESSIONS_DIR = os.path.join(CLAUDE_DIR, "sessions")
-PROJECTS_DIR = os.path.join(CLAUDE_DIR, "projects")
-JOBS_DIR = os.path.join(CLAUDE_DIR, "jobs")
+CLAUDE_DIR = os.path.join(HOME, ".claude")  # 既定のアカウントの設定のディレクトリ
 CACHE_DIR = os.path.join(HOME, ".cache", "claude-sessions")
 SNAPSHOT_PATH = os.path.join(CACHE_DIR, "state.json")
 TOPICS_PATH = os.path.join(CACHE_DIR, "topics.json")
@@ -225,8 +223,27 @@ def read_head_entries(path, max_bytes=HEAD_BYTES):
     return _parse_lines(data, drop_first=False, drop_last=size > max_bytes)
 
 
-def find_transcript(session_id):
-    paths = glob.glob(os.path.join(glob.escape(PROJECTS_DIR), "*", glob.escape(session_id) + ".jsonl"))
+def config_dirs(home=HOME):
+    """アカウントごとの設定のディレクトリ。既定の ~/.claude と、CLAUDE_CONFIG_DIR に指定して起動する ~/.claude-*
+    （sessions/ があるものだけ）。"""
+    others = sorted(glob.glob(os.path.join(glob.escape(home), ".claude-*")))
+    return [os.path.join(home, ".claude")] + [d for d in others if os.path.isdir(os.path.join(d, "sessions"))]
+
+
+def projects_dirs(dirs=None):
+    """会話の記録のフォルダー。アカウントの間で symlink で共有していれば 1 つになる。"""
+    out = []
+    for d in (config_dirs() if dirs is None else dirs):
+        real = os.path.realpath(os.path.join(d, "projects"))
+        if real not in out and os.path.isdir(real):
+            out.append(real)
+    return out
+
+
+def find_transcript(session_id, dirs=None):
+    paths = []
+    for d in (projects_dirs() if dirs is None else dirs):
+        paths += glob.glob(os.path.join(glob.escape(d), "*", glob.escape(session_id) + ".jsonl"))
     return max(paths, key=os.path.getmtime) if paths else None
 
 
@@ -302,10 +319,11 @@ def build_sessions(agents, registry, info_fn, job_fn, now_ms, stale_ms=STALE_MS,
             "last_activity": info.get("last_activity"), "has_record": bool(info.get("has_record")),
             "waiting_for": None,
             "tmux_session": None, "window": None, "pane": None, "bg_id": None,
+            "config_dir": a.get("configDir"),  # どのアカウントのものか（gather が付ける）
         }
         if kind == "background":
             s["bg_id"] = a.get("id")
-            job = job_fn(s["bg_id"]) or {}
+            job = job_fn(s["bg_id"], s["config_dir"]) or {}
             state = a.get("state") or "unknown"
             since = None if state == "working" else (info.get("last_activity") or job.get("updatedAt") or a.get("startedAt"))
             if job.get("detail"):
@@ -336,9 +354,9 @@ def build_sessions(agents, registry, info_fn, job_fn, now_ms, stale_ms=STALE_MS,
     return out
 
 
-def load_registry():
+def load_registry(config_dir=CLAUDE_DIR):
     reg = {}
-    for path in glob.glob(os.path.join(glob.escape(SESSIONS_DIR), "*.json")):
+    for path in glob.glob(os.path.join(glob.escape(config_dir), "sessions", "*.json")):
         try:
             with open(path) as f:
                 d = json.load(f)
@@ -349,11 +367,11 @@ def load_registry():
     return reg
 
 
-def load_job(bg_id):
+def load_job(bg_id, config_dir=None):
     if not bg_id or not re.fullmatch(r"[0-9a-f]{6,64}", bg_id):
         return None
     try:
-        with open(os.path.join(JOBS_DIR, bg_id, "state.json")) as f:
+        with open(os.path.join(config_dir or CLAUDE_DIR, "jobs", bg_id, "state.json")) as f:
             d = json.load(f)
     except (OSError, ValueError):
         return None
@@ -364,10 +382,24 @@ def claude_bin():
     return shutil.which("claude") or os.path.join(HOME, ".local", "bin", "claude")
 
 
-def run_agents_json(registry):
-    """`claude agents --json` を読む。失敗したら registry だけで一覧を作る。"""
+def account_prefix(config_dir):
+    """claude のコマンドの前に付けて、そのアカウント（設定のディレクトリ）で動かす。既定のアカウントには何も付けない
+    （このプロセスの CLAUDE_CONFIG_DIR は drop_callers_account で外してある）。"""
+    if not config_dir or config_dir == CLAUDE_DIR:
+        return []
+    return ["/usr/bin/env", "CLAUDE_CONFIG_DIR=" + config_dir]
+
+
+def drop_callers_account(environ=None):
+    """呼んだ側のアカウントを引き継がない。ca のペインから呼ばれても、既定のアカウントとして動く。"""
+    (os.environ if environ is None else environ).pop("CLAUDE_CONFIG_DIR", None)
+
+
+def run_agents_json(registry, config_dir=None, run=subprocess.run):
+    """そのアカウントの `claude agents --json` を読む。失敗したら registry だけで一覧を作る。"""
     try:
-        out = subprocess.run([claude_bin(), "agents", "--json"], capture_output=True, text=True, timeout=20).stdout
+        out = run(account_prefix(config_dir) + [claude_bin(), "agents", "--json"],
+                  capture_output=True, text=True, timeout=20).stdout
         data = json.loads(out)
         if isinstance(data, list):
             return data
@@ -385,9 +417,20 @@ def now_ms():
     return int(time.time() * 1000)
 
 
+def gather(dirs=None, load=load_registry, list_agents=run_agents_json):
+    """アカウントごとの registry と `claude agents --json` を 1 つにまとめる。sessions/ も一覧もアカウントごとに
+    分かれているので、既定のアカウントだけを読むと、ほかのアカウントのセッションが一覧から漏れる。
+    一覧の各行には、どのアカウントのものかを configDir で付ける。"""
+    agents, reg = [], {}
+    for d in (config_dirs() if dirs is None else dirs):
+        r = load(d)
+        reg.update(r)
+        agents += [dict(a, configDir=d) for a in list_agents(r, d)]
+    return agents, reg
+
+
 def snapshot():
-    reg = load_registry()
-    agents = run_agents_json(reg)
+    agents, reg = gather()
     t = now_ms()
     return {"generated_at": t, "sessions": build_sessions(agents, reg, _cache.info, load_job, t, holds=load_holds())}
 
@@ -800,15 +843,16 @@ EndDeps = collections.namedtuple(
 TRASH_DIR = os.path.join(HOME, ".Trash")
 
 
-def transcript_paths(session_id, projects_dir=PROJECTS_DIR):
+def transcript_paths(session_id, dirs=None):
     """セッションの会話の記録（<id>.jsonl）と、隣の同じ名前のフォルダー（サブエージェントの記録など）。"""
     if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z-]{5,63}", session_id or ""):
         return []
     out = []
-    for project in sorted(glob.glob(os.path.join(glob.escape(projects_dir), "*"))):
-        for path in (os.path.join(project, session_id + ".jsonl"), os.path.join(project, session_id)):
-            if os.path.lexists(path):
-                out.append(path)
+    for projects_dir in (projects_dirs() if dirs is None else dirs):
+        for project in sorted(glob.glob(os.path.join(glob.escape(projects_dir), "*"))):
+            for path in (os.path.join(project, session_id + ".jsonl"), os.path.join(project, session_id)):
+                if os.path.lexists(path):
+                    out.append(path)
     return out
 
 
@@ -893,21 +937,23 @@ def end_session(session_id, name, deps=None, delete=False):
         bg_id = s.get("bg_id")
         if not bg_id:
             return _result(False, "background の ID が分かりません")
+        claude = account_prefix(s.get("config_dir")) + ["claude"]  # そのセッションのアカウントで動かす
+
         def remove():
-            return "\n".join(filter(None, [deps.run(["claude", "stop", bg_id]), deps.run(["claude", "rm", bg_id])]))
+            return "\n".join(filter(None, [deps.run(claude + ["stop", bg_id]), deps.run(claude + ["rm", bg_id])]))
 
         def daemon_running():
-            return "not running" not in deps.run(["claude", "daemon", "status"])
+            return "not running" not in deps.run(claude + ["daemon", "status"])
 
         out = remove()
         # claude stop / rm は daemon（background のサービス）が要るが、自分では立ち上げない。
         # 動いていなければ一時的に立ち上げてやり直し、終わったら止める
         if deps.find_session(session_id) and not daemon_running():
-            deps.spawn(["claude", "daemon", "run"])
+            deps.spawn(claude + ["daemon", "run"])
             came_up = _poll(deps, daemon_running)
             if came_up:
                 out = remove()
-            deps.run(["claude", "daemon", "stop", "--any", "--keep-workers"])
+            deps.run(claude + ["daemon", "stop", "--any", "--keep-workers"])
             if not came_up:
                 return _result(False, "background のサービス（daemon）を立ち上げられなかったので、一覧から外せませんでした: " + out)
         if deps.find_session(session_id):
@@ -1101,6 +1147,7 @@ def ensure_path():
 def main(argv=None):
     import argparse
     ensure_path()
+    drop_callers_account()
     p = argparse.ArgumentParser(description="止まっている Claude Code のセッションを一覧し、名前を付けて終える")
     sub = p.add_subparsers(dest="cmd", required=True)
     pl = sub.add_parser("list", help="一覧を出す")

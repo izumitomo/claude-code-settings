@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import tempfile
+import types
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -143,7 +144,7 @@ class BuildSessionsTest(unittest.TestCase):
     def build(self, agents, reg, infos=None, jobs=None, holds=None):
         infos = infos or {}
         return cs.build_sessions(agents, reg, lambda sid: infos.get(sid, cs.EMPTY_INFO),
-                                 lambda sid: (jobs or {}).get(sid), NOW, holds=holds)
+                                 lambda bg_id, config_dir: (jobs or {}).get(bg_id), NOW, holds=holds)
 
     def test_hold_lasts_until_the_conversation_moves(self):
         info = {"a": dict(cs.EMPTY_INFO, last_activity=NOW - HOUR)}
@@ -852,13 +853,15 @@ class EndSessionTest(unittest.TestCase):
 
         return self.deps(FakeTmux(EMPTY_BOX), session=bg)._replace(run=run), runs
 
-    def daemon_deps(self, running=False, comes_up=True):
+    def daemon_deps(self, running=False, comes_up=True, config_dir=None):
         """daemon が動いているときだけ claude rm が効く、手元と同じ振る舞いの偽物。"""
         runs, daemon = [], {"running": running}
-        bg = dict(sess("b", state="blocked", kind="background", pane=None), bg_id="b407dfe2", pid=None)
+        bg = dict(sess("b", state="blocked", kind="background", pane=None), bg_id="b407dfe2", pid=None,
+                  config_dir=config_dir)
 
         def run(cmd):
             runs.append(cmd)
+            cmd = cmd[cmd.index("claude"):]  # ほかのアカウントのときは、前に env CLAUDE_CONFIG_DIR=… が付く
             if cmd[1:3] == ["daemon", "status"]:
                 return "pid:     1" if daemon["running"] else "not running"
             if cmd[1:3] == ["daemon", "stop"]:
@@ -929,6 +932,25 @@ class EndSessionTest(unittest.TestCase):
         self.assertTrue(cs.end_session("b", None, deps)["ok"])
         self.assertEqual(self.trashed, [])
 
+    # ---- ほかのアカウント（CLAUDE_CONFIG_DIR を付けて起動したもの） ----
+    ALPHA = "/Users/yu/.claude-alpha"
+    ALPHA_PREFIX = ["/usr/bin/env", "CLAUDE_CONFIG_DIR=/Users/yu/.claude-alpha"]
+
+    def test_background_on_another_account_is_stopped_under_that_account(self):
+        deps, runs, _ = self.daemon_deps(running=True, config_dir=self.ALPHA)
+        result = cs.end_session("b", None, deps)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(runs, [self.ALPHA_PREFIX + ["claude", "stop", "b407dfe2"],
+                                self.ALPHA_PREFIX + ["claude", "rm", "b407dfe2"]])
+
+    def test_background_daemon_is_started_under_the_sessions_account(self):
+        deps, runs, _ = self.daemon_deps(running=False, config_dir=self.ALPHA)
+        result = cs.end_session("b", None, deps, delete=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.spawned, [self.ALPHA_PREFIX + ["claude", "daemon", "run"]])
+        self.assertEqual(runs[-1], self.ALPHA_PREFIX + ["claude", "daemon", "stop", "--any", "--keep-workers"])
+        self.assertEqual([cmd for cmd in runs if cmd[:2] != self.ALPHA_PREFIX], [])
+
 
 class TranscriptPathsTest(unittest.TestCase):
     def setUp(self):
@@ -940,16 +962,36 @@ class TranscriptPathsTest(unittest.TestCase):
         open(os.path.join(self.proj, "e4e28608-87d5-474f-b0b0-b6755154665d.jsonl"), "w").close()
 
     def test_record_and_its_folder(self):
-        self.assertEqual(cs.transcript_paths("3364b919-ba0a-4947-9f50-3349634fbd55", projects_dir=self.dir),
+        self.assertEqual(cs.transcript_paths("3364b919-ba0a-4947-9f50-3349634fbd55", dirs=[self.dir]),
                          [os.path.join(self.proj, "3364b919-ba0a-4947-9f50-3349634fbd55.jsonl"), os.path.join(self.proj, "3364b919-ba0a-4947-9f50-3349634fbd55")])
 
     def test_record_only(self):
-        self.assertEqual(cs.transcript_paths("e4e28608-87d5-474f-b0b0-b6755154665d", projects_dir=self.dir), [os.path.join(self.proj, "e4e28608-87d5-474f-b0b0-b6755154665d.jsonl")])
+        self.assertEqual(cs.transcript_paths("e4e28608-87d5-474f-b0b0-b6755154665d", dirs=[self.dir]), [os.path.join(self.proj, "e4e28608-87d5-474f-b0b0-b6755154665d.jsonl")])
 
     def test_unsafe_id_is_rejected(self):
         open(os.path.join(self.dir, "outside-file.jsonl"), "w").close()  # ../ で届いてしまう場所
-        self.assertEqual(cs.transcript_paths("../outside-file", projects_dir=self.dir), [])
-        self.assertEqual(cs.transcript_paths("*", projects_dir=self.dir), [])
+        self.assertEqual(cs.transcript_paths("../outside-file", dirs=[self.dir]), [])
+        self.assertEqual(cs.transcript_paths("*", dirs=[self.dir]), [])
+
+    def other_account_record(self):
+        """projects/ を共有していない、ほかのアカウントの会話の記録。"""
+        other = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, other)
+        os.makedirs(os.path.join(other, "-Users-yu-src-y"))
+        path = os.path.join(other, "-Users-yu-src-y", "9d4065b6-2ae4-4b80-b86e-24e2f2aec5c3.jsonl")
+        open(path, "w").close()
+        return other, path
+
+    def test_record_of_another_account(self):
+        other, path = self.other_account_record()
+        self.assertEqual(cs.transcript_paths("9d4065b6-2ae4-4b80-b86e-24e2f2aec5c3", dirs=[self.dir, other]),
+                         [path])
+
+    def test_find_transcript_looks_in_every_projects_dir(self):
+        other, path = self.other_account_record()
+        self.assertEqual(cs.find_transcript("9d4065b6-2ae4-4b80-b86e-24e2f2aec5c3", dirs=[self.dir, other]),
+                         path)
+        self.assertIsNone(cs.find_transcript("9d4065b6-2ae4-4b80-b86e-24e2f2aec5c3", dirs=[self.dir]))
 
 
 class MoveToTrashTest(unittest.TestCase):
@@ -1057,6 +1099,93 @@ class SwiftBarTest(unittest.TestCase):
         out = cs.render_swiftbar({"generated_at": NOW, "sessions": []}, now_ms=NOW + 10 * MIN,
                                  script="/p", port=1)
         self.assertTrue(out.splitlines()[0].startswith("⏳?"))
+
+
+class AccountsTest(unittest.TestCase):
+    """c（~/.claude）と ca（CLAUDE_CONFIG_DIR=~/.claude-alpha）のように、設定のディレクトリを分けたアカウント。
+    sessions/ と jobs/ と `claude agents --json` の結果は、アカウントごとに分かれる。"""
+
+    def setUp(self):
+        self.home = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.home)
+        self.main = os.path.join(self.home, ".claude")
+        self.alpha = os.path.join(self.home, ".claude-alpha")
+        os.makedirs(os.path.join(self.main, "sessions"))
+        os.makedirs(os.path.join(self.alpha, "sessions"))
+
+    def test_config_dirs_are_the_default_and_the_others_with_sessions(self):
+        os.makedirs(os.path.join(self.home, ".claude-notes"))  # sessions/ がなければ、設定のディレクトリでない
+        open(os.path.join(self.home, ".claude.json"), "w").close()
+        self.assertEqual(cs.config_dirs(self.home), [self.main, self.alpha])
+
+    def test_registry_is_read_from_the_given_account(self):
+        with open(os.path.join(self.alpha, "sessions", "55788.json"), "w") as f:
+            json.dump({"sessionId": "a", "tmux": "1:@1.%3"}, f)
+        self.assertEqual(list(cs.load_registry(self.alpha)), ["a"])
+        self.assertEqual(cs.load_registry(self.main), {})
+
+    def test_agents_are_listed_under_each_account(self):
+        cmds = []
+
+        def run(cmd, **kwargs):
+            cmds.append(cmd)
+            return types.SimpleNamespace(stdout=json.dumps([interactive("a", "idle")]))
+
+        self.assertEqual(cs.run_agents_json({}, cs.CLAUDE_DIR, run=run)[0]["sessionId"], "a")
+        cs.run_agents_json({}, self.alpha, run=run)
+        self.assertEqual(cmds[0][1:], ["agents", "--json"])
+        self.assertEqual(cmds[1][:2], ["/usr/bin/env", "CLAUDE_CONFIG_DIR=" + self.alpha])
+        self.assertEqual(cmds[1][3:], ["agents", "--json"])
+
+    def test_gather_merges_accounts_and_marks_each_agent(self):
+        regs = {self.main: {"m": registry("m")}, self.alpha: {"a": registry("a", tmux="1:@1.%3")}}
+        agents, reg = cs.gather([self.main, self.alpha], load=regs.get,
+                                list_agents=lambda r, d: [interactive(sid, "idle") for sid in r])
+        self.assertEqual([(a["sessionId"], a["configDir"]) for a in agents], [("m", self.main), ("a", self.alpha)])
+        self.assertEqual(sorted(reg), ["a", "m"])
+
+    def test_session_carries_its_account(self):
+        out = cs.build_sessions([interactive("a", "idle", configDir=self.alpha)], {"a": registry("a", tmux="1:@1.%3")},
+                                lambda sid: cs.EMPTY_INFO, lambda bg_id, config_dir: None, NOW)
+        self.assertEqual(out[0]["config_dir"], self.alpha)
+        self.assertEqual(out[0]["pane"], "%3")
+
+    def test_background_job_is_asked_from_its_account(self):
+        asked = []
+        bg = {"id": "b407dfe2", "cwd": "/x", "kind": "background", "startedAt": NOW - DAY,
+              "sessionId": "b407dfe2-full", "state": "blocked", "configDir": self.alpha}
+        cs.build_sessions([bg], {}, lambda sid: cs.EMPTY_INFO, lambda bg_id, config_dir: asked.append((bg_id, config_dir)),
+                          NOW)
+        self.assertEqual(asked, [("b407dfe2", self.alpha)])
+
+    def test_job_is_read_from_the_given_account(self):
+        os.makedirs(os.path.join(self.alpha, "jobs", "b407dfe2"))
+        with open(os.path.join(self.alpha, "jobs", "b407dfe2", "state.json"), "w") as f:
+            json.dump({"updatedAt": iso(NOW - HOUR), "detail": "止まった"}, f)
+        self.assertEqual(cs.load_job("b407dfe2", self.alpha), {"updatedAt": NOW - HOUR, "detail": "止まった"})
+        self.assertIsNone(cs.load_job("b407dfe2", self.main))
+
+    def test_default_account_needs_no_prefix(self):
+        self.assertEqual(cs.account_prefix(cs.CLAUDE_DIR), [])
+        self.assertEqual(cs.account_prefix(None), [])
+        self.assertEqual(cs.account_prefix(self.alpha), ["/usr/bin/env", "CLAUDE_CONFIG_DIR=" + self.alpha])
+
+    def test_callers_account_is_not_inherited(self):
+        """ca のペインから呼ばれても、既定のアカウントとして動く（ほかのアカウントは account_prefix で明示する）。"""
+        env = {"CLAUDE_CONFIG_DIR": self.alpha, "PATH": "/bin"}
+        cs.drop_callers_account(env)
+        self.assertEqual(env, {"PATH": "/bin"})
+
+    def test_shared_projects_are_listed_once(self):
+        os.makedirs(os.path.join(self.main, "projects"))
+        os.symlink(os.path.join(self.main, "projects"), os.path.join(self.alpha, "projects"))
+        self.assertEqual(cs.projects_dirs([self.main, self.alpha]), [os.path.join(self.main, "projects")])
+
+    def test_separate_projects_are_all_listed(self):
+        os.makedirs(os.path.join(self.main, "projects"))
+        os.makedirs(os.path.join(self.alpha, "projects"))
+        self.assertEqual(cs.projects_dirs([self.main, self.alpha]),
+                         [os.path.join(self.main, "projects"), os.path.join(self.alpha, "projects")])
 
 
 if __name__ == "__main__":
